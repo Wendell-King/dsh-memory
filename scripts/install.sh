@@ -24,4 +24,3 @@ PY
 
 echo "installed. Restart deepseek-shell (or the dsh-go app) to load the plugin."
 echo "dashboard url: $HOME/.dsh/memory/dashboard-url.txt"
-

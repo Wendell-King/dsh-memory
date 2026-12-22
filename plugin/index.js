@@ -370,6 +370,84 @@ export function apply(ctx, config = {}) {
     }
   });
 
+  // ------------------------------------------------------------ dsh-go native entry
+  ctx.inject(["dshGo"], (ctx) => {
+    const isZh = (locale) => !String(locale || "").startsWith("en");
+
+    async function readStats() {
+      let port = Number(cfg.httpPort) || 3847;
+      try {
+        const info = JSON.parse(fs.readFileSync(path.join(home, "worker.json"), "utf8"));
+        if (info && Number(info.http_port) > 0) port = Number(info.http_port);
+      } catch {}
+      let token = "";
+      try {
+        token = fs.readFileSync(path.join(home, "dashboard-token"), "utf8").trim();
+      } catch {}
+      const res = await fetch(`http://127.0.0.1:${port}/api/stats`, {
+        headers: token ? { "X-Memory-Token": token } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    }
+
+    ctx.dshGo.panel("memory", {
+      view: (scope, caps) => {
+        const zh = isZh(caps.locale);
+        return {
+          type: "stack",
+          title: zh ? "记忆库" : "Memory",
+          children: [
+            { type: "row", children: [
+              { type: "metric", label: zh ? "记忆" : "Memories", value: { $: "data.total" }, caption: zh ? "条" : "items" },
+              { type: "metric", label: zh ? "活跃" : "Active", value: { $: "data.active" } },
+              { type: "metric", label: zh ? "注入 token" : "Injected tokens", value: { $: "data.inject_tokens" } },
+            ] },
+            { type: "keyValue", items: [
+              [zh ? "嵌入模型" : "Embedding", { $: "data.embed_model" }],
+              [zh ? "会话" : "Sessions", { $: "data.sessions" }],
+              [zh ? "任务" : "Jobs", { $: "data.jobs" }],
+            ] },
+            { type: "actions", items: [
+              { label: zh ? "复制看板链接" : "Copy dashboard link", action: "copy-link", icon: "copy", style: "primary" },
+              { label: zh ? "刷新" : "Refresh", action: "refresh", icon: "refresh" },
+            ] },
+            { type: "text", text: zh ? "看板是独立网页，复制链接后在浏览器打开。" : "The dashboard is a separate web page. Copy the link and open it in a browser.", tone: "muted" },
+          ],
+        };
+      },
+      data: async (scope, emit) => {
+        try {
+          const s = await readStats();
+          emit({
+            total: s.total ?? "—",
+            active: s.active ?? "—",
+            inject_tokens: s.inject_tokens ?? "—",
+            embed_model: s.embed_model || "—",
+            sessions: s.sessions ?? "—",
+            jobs: Object.entries(s.jobs || {}).map(([k, v]) => `${k} ${v}`).join(" · ") || "—",
+          });
+        } catch {
+          emit({ total: "—", active: "—", inject_tokens: "—", embed_model: "未连接", sessions: "—", jobs: "—" });
+        }
+        return () => {};
+      },
+      actions: {
+        "copy-link": async (scope, event) => {
+          const zh = isZh(event.locale);
+          try {
+            const s = await readStats();
+            if (!s.lan_url) return { toast: zh ? "看板还没启动" : "Dashboard is not running" };
+            return { copy: s.lan_url, toast: zh ? "已复制看板链接" : "Dashboard link copied" };
+          } catch {
+            return { toast: zh ? "看板还没启动" : "Dashboard is not running" };
+          }
+        },
+        refresh: () => ({ refresh: true }),
+      },
+    });
+  });
+
   // ------------------------------------------------------------ start
   ctx.effect(() => {
     ensureWorker();

@@ -1,16 +1,41 @@
 {
   "name": "dsh-memory-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Local offline memory for DeepSeek Harness: automatic capture, budgeted recall, and a LAN dashboard.",
   "main": "index.js",
   "files": ["index.js", "cordis.patch.yml", "package.json"],
-  "engines": {"node": ">=20"},
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": { "zh": "记忆库", "en": "Memory" },
+    "icon": "book",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "open-memory",
+          "label": { "zh": "记忆库", "en": "Memory" },
+          "icon": "book",
+          "effect": { "type": "open", "page": "panel:memory" }
+        }
+      ],
+      "panels": [
+        {
+          "id": "memory",
+          "title": { "zh": "记忆库", "en": "Memory" },
+          "icon": "book",
+          "placement": ["features", "session.tab", "plugin"]
+        }
+      ]
+    }
   }
 }
-
