@@ -48,10 +48,18 @@ docs/             调研笔记与看板预览图
 
 ```bash
 cd dsh-memory
+bash scripts/install.sh --with-models --with-llm
+```
+
+克隆仓库后执行上面这一条，脚本会安装 Python 依赖、把 `plugin/` 作为 link 依赖装进 web profile、把 `dsh-memory-plugin` 加入 `dsh.profile.bundles`、下载本地模型，并备份原 `package.json` 与 `cordis.patch.yml`。`--with-llm` 会安装 `llama-cpp-python`；如果那台机器不方便编译，可以先不写它，规则抽取和检索仍可用，之后再单独补。
+
+只安装插件、不下载模型：
+
+```bash
 bash scripts/install.sh
 ```
 
-脚本会：`pip install -e .`、把 `plugin/` 作为 link 依赖装进 web profile、把 `dsh-memory-plugin` 加入 `dsh.profile.bundles`，并备份原 `package.json` 与 `cordis.patch.yml`。
+模型下载约 2.7GB（bge-m3 约 570MB、Qwen2.5-3B 约 2.1GB），需要网络和磁盘；模型默认落在 `~/.dsh/memory/models`，不需要手动改路径。下载脚本在 `scripts/download_models.py`，也可以单独重跑。
 
 安装后在 dsh 里重启 web 引擎（dsh-go App 里重启/重开即可）加载插件。首次启动会自动生成：
 

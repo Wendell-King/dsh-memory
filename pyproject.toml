@@ -13,6 +13,7 @@ dependencies = [
     "tokenizers>=0.15",
     "zstandard>=0.22",
     "pypdf>=4",
+    "huggingface_hub>=0.23",
 ]
 
 [project.optional-dependencies]
@@ -23,4 +24,3 @@ dsh-memory = "dsh_memory.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["dsh_memory*"]
-
