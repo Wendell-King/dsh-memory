@@ -1,0 +1,123 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from dsh_memory import extract, textutil
+from dsh_memory.ingest import chunk_text
+from dsh_memory.mcp_server import McpServer, TOOLS
+from dsh_memory.store import MemoryStore
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.prev_home = os.environ.get("DSH_MEMORY_HOME")
+        self.prev_embed = os.environ.get("DSH_MEMORY_EMBED")
+        os.environ["DSH_MEMORY_HOME"] = self.tmp.name
+        os.environ["DSH_MEMORY_EMBED"] = "hash"
+        self.store = MemoryStore()
+
+    def tearDown(self):
+        self.store.conn.close()
+        if self.prev_home is None:
+            os.environ.pop("DSH_MEMORY_HOME", None)
+        else:
+            os.environ["DSH_MEMORY_HOME"] = self.prev_home
+        if self.prev_embed is None:
+            os.environ.pop("DSH_MEMORY_EMBED", None)
+        else:
+            os.environ["DSH_MEMORY_EMBED"] = self.prev_embed
+        self.tmp.cleanup()
+
+    def test_add_search_and_dedupe(self):
+        a = self.store.add_memory("用户喜欢简洁直接的答案。", kind="preference", importance=0.9)
+        self.assertFalse(a["duplicate"])
+        b = self.store.add_memory("用户喜欢简洁直接的答案。", kind="preference")
+        self.assertTrue(b["duplicate"])
+        self.assertEqual(a["id"], b["id"])
+        self.store.add_memory("看板端口是 3847。", kind="fact", scope="project:abc")
+        results = self.store.search("看板端口", top_k=3, current_scope="project:abc")
+        self.assertTrue(results)
+        self.assertEqual(results[0]["kind"], "fact")
+        self.assertIn("score", results[0])
+        self.assertGreater(results[0]["score"], 0)
+
+    def test_forget_and_stats(self):
+        a = self.store.add_memory("临时记忆", kind="fact")
+        self.assertEqual(self.store.stats()["total"], 1)
+        self.assertTrue(self.store.forget(a["id"]))
+        self.assertEqual(self.store.stats()["total"], 0)
+        self.assertIsNone(self.store.search("临时记忆", top_k=3)[0] if self.store.search("临时记忆", top_k=3) else None)
+
+    def test_heat_lifecycle(self):
+        now = 1_800_000_000_000
+        base = {"created_at": now - 30 * 86400000, "importance": 0.8, "use_count": 0, "state": "normal", "half_life_days": 30}
+        normal = dict(base)
+        pending = dict(base, state="pending")
+        scar = dict(base, state="scar")
+        self.assertAlmostEqual(self.store.heat(normal, now), 0.8 * 2.5 * 0.5, places=4)
+        self.assertGreater(self.store.heat(pending, now), self.store.heat(normal, now))
+        self.assertGreaterEqual(self.store.heat(scar, now), 3.0)
+
+    def test_context_budget_and_core(self):
+        self.store.set_setting("inject_budget_tokens", "90")
+        self.store.add_memory("用户偏好简洁直接的回复。", kind="core", importance=0.9, pinned=True)
+        for i in range(20):
+            self.store.add_memory(f"记笔记样本 {i}：这是一条用于测试预算裁剪的记忆内容。", kind="fact")
+        res = self.store.build_context("记笔记样本", budget_tokens=90, top_k=8)
+        self.assertLessEqual(res["tokens"], 90)
+        self.assertIn("用户偏好简洁直接的回复", res["text"])
+
+    def test_extraction_precision(self):
+        noisy = "把后两期，第三和第四期的相关所有信息，复习一下包括我们之前最早的时候聊的，所有的都复习一下。"
+        self.assertEqual(extract.extract_candidates(noisy, include_assistant=False), [])
+        c = extract.extract_candidates("我喜欢简洁直接的答案。记住看板端口是 3847。", include_assistant=False)
+        self.assertEqual(c[0]["kind"], "core")
+        self.assertGreaterEqual(c[0]["importance"], 0.8)
+        todo = extract.extract_candidates("下一步把历史会话回填完。", include_assistant=False)
+        self.assertEqual(todo[0]["kind"], "todo")
+        self.assertEqual(todo[0]["state"], "pending")
+
+    def test_chunking_keeps_heading(self):
+        text = "# 标题\n\n段落一\n\n## 子节\n\n" + ("内容" * 500)
+        chunks = chunk_text(text, max_chars=300)
+        self.assertGreater(len(chunks), 1)
+        self.assertIn("标题", chunks[0]["content"])
+        self.assertTrue(all(len(c["content"]) <= 520 for c in chunks))
+
+    def test_session_summary(self):
+        short = extract.session_summary([{"user_text": "在吗", "assistant_text": "在"}])
+        self.assertIsNone(short)
+        turns = [
+            {"user_text": "请帮我设计一套本地记忆系统。" * 3, "assistant_text": "好的，先讨论架构和预算。"},
+            {"user_text": "决定采用 SQLite 加 bge-m3。" * 3, "assistant_text": "结论是使用混合检索。"},
+        ]
+        s = extract.session_summary(turns)
+        self.assertIsNotNone(s)
+        self.assertEqual(s["kind"], "episode")
+        self.assertIn("会话摘要", s["content"])
+
+    def test_textutil_fts(self):
+        toks = textutil.fts_tokens("记忆系统 Memory")
+        self.assertIn("记忆", toks)
+        self.assertIn("memory", toks)
+        self.assertTrue(textutil.looks_secret("password=abc123"))
+        self.assertFalse(textutil.looks_secret("普通的一句话"))
+
+    def test_mcp_handshake(self):
+        srv = McpServer(self.store)
+        r = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        self.assertEqual(r["result"]["serverInfo"]["name"], "dsh-memory")
+        tools = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+        self.assertIn("memory_search", [t["name"] for t in tools])
+        self.assertEqual(len(tools), len(TOOLS))
+        add = srv.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                          "params": {"name": "memory_add", "arguments": {"content": "用户喜欢深色主题。"}}})
+        self.assertFalse(add["result"]["isError"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

@@ -1,0 +1,28 @@
+# Runtime data and models (never commit)
+logs/
+models/
+*.log
+*.db
+*.db-wal
+*.db-shm
+backups/
+dashboard-token
+dashboard-url.txt
+worker.json
+worker.pid
+worker.sock
+.env
+.env.*
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+# Node
+node_modules/
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

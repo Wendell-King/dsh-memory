@@ -1,0 +1,16 @@
+{
+  "name": "dsh-memory-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local offline memory for DeepSeek Harness: automatic capture, budgeted recall, and a LAN dashboard.",
+  "main": "index.js",
+  "files": ["index.js", "cordis.patch.yml", "package.json"],
+  "engines": {"node": ">=20"},
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
+

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#050816">
+  <title>dsh 记忆库</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand"><span class="brand-star">✦</span> DSH MEMORY <span class="brand-sub">记忆库</span></div>
+    <nav class="nav" id="nav">
+      <button data-view="galaxy" class="active">银河</button>
+      <button data-view="memories">记忆</button>
+      <button data-view="sessions">会话</button>
+      <button data-view="search">检索</button>
+      <button data-view="audit">审计</button>
+      <button data-view="settings">设置</button>
+    </nav>
+    <div class="top-stats" id="topStats"></div>
+    <button class="icon-btn" id="refreshBtn" title="刷新">⟳</button>
+  </header>
+
+  <main id="main">
+    <section class="view active" id="view-galaxy">
+      <canvas id="galaxyCanvas"></canvas>
+      <div class="panel galaxy-left" id="galaxyLeft">
+        <div class="row galaxy-head">
+          <div>
+            <div class="eyebrow">
+              <span class="eyebrow-full">MEMORY GALAXY</span>
+              <span class="eyebrow-short">DSH MEMORY</span>
+            </div>
+            <h1>
+              <span class="title-cn">记忆银河</span>
+              <span class="title-en">Memory Galaxy</span>
+            </h1>
+          </div>
+          <button class="btn small galaxy-toggle" id="galaxyPanelToggle">☰</button>
+        </div>
+        <div class="galaxy-collapse">
+          <div class="sub" id="galaxySub">核心长期记忆在银心，短期记忆沿旋臂向外延伸</div>
+          <div class="galaxy-stats" id="galaxyStats"></div>
+          <input id="galaxySearch" class="input" type="search" placeholder="搜索记忆（内容 / 标签）…" autocomplete="off">
+          <div class="chips" id="kindChips"></div>
+          <div class="row gap wrap">
+            <button class="btn small" id="toggleLabels">标签</button>
+            <button class="btn small" id="toggleTop">俯视</button>
+            <button class="btn small" id="resetView">重置</button>
+          </div>
+          <div class="hint">拖动旋转/上下翻转 · 滚轮/双指缩放 · 10秒无操作后自动旋转 · 单击查看详情</div>
+        </div>
+      </div>
+
+      <div class="panel galaxy-right">
+        <div class="panel-title">星点分布</div>
+        <div id="kindDist"></div>
+        <div class="panel-title mt">状态（当前推演）</div>
+        <div id="stateDist" class="state-dist"></div>
+        <div class="panel-title mt">作用域</div>
+        <div id="scopeDist" class="scope-dist"></div>
+        <div class="panel-title mt">数据源</div>
+        <div class="kv" id="galaxySource"></div>
+        <div class="quick" id="galaxyQuick"></div>
+      </div>
+
+      <div class="panel galaxy-bottom">
+        <div class="slider-head">
+          <span class="slider-title">遗忘推演</span>
+          <span id="simLabel" class="sim-label">今天</span>
+          <span class="hint right">-365 天 ← → +365 天</span>
+        </div>
+        <input id="forgetSlider" type="range" min="-365" max="365" value="0" step="1">
+        <div class="ticks"><span>-365</span><span>-180</span><span>-90</span><span>今天</span><span>+90</span><span>+180</span><span>+365</span></div>
+      </div>
+      <div id="galaxyTip" class="tip"></div>
+    </section>
+
+    <section class="view" id="view-memories">
+      <div class="page-head">
+        <div><div class="eyebrow">MEMORIES</div><h2>记忆浏览</h2></div>
+        <div class="row gap wrap">
+          <input id="memSearch" class="input" placeholder="关键词过滤…">
+          <select id="memKind" class="input"><option value="">全部类别</option></select>
+          <select id="memState" class="input">
+            <option value="">全部状态</option><option value="normal">普通</option>
+            <option value="pending">未闭环</option><option value="scar">疤痕</option><option value="promise">承诺</option>
+          </select>
+          <label class="check"><input type="checkbox" id="memArchived" checked> 含归档</label>
+          <button class="btn primary" id="addMemoryBtn">+ 新记忆</button>
+        </div>
+      </div>
+      <div id="memList" class="list"></div>
+      <div class="pager" id="memPager"></div>
+    </section>
+
+    <section class="view" id="view-sessions">
+      <div class="page-head">
+        <div><div class="eyebrow">SESSIONS</div><h2>会话与时间线</h2></div>
+        <div class="hint">会话摘要、关键轮次与注入记录</div>
+      </div>
+      <div class="split">
+        <div id="sessionList" class="session-list"></div>
+        <div id="sessionDetail" class="session-detail panel"><div class="empty">选择左侧会话查看详情</div></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-search">
+      <div class="page-head">
+        <div><div class="eyebrow">RETRIEVAL LAB</div><h2>检索与注入预览</h2></div>
+        <div class="hint">向量 + BM25 混合检索，查看排序、相似度与自动注入预算</div>
+      </div>
+      <div class="panel search-panel">
+        <div class="row gap wrap">
+          <input id="labQuery" class="input grow" placeholder="输入一个问题，例如：记忆看板端口是多少？">
+          <select id="labKind" class="input"><option value="">全部类别</option></select>
+          <input id="labTop" class="input small-input" type="number" min="1" max="20" value="8" title="top_k">
+          <button class="btn primary" id="labGo">检索</button>
+        </div>
+        <div class="row gap wrap mt">
+          <input id="labScope" class="input" placeholder="当前作用域（可选），如 project:3ed4da03ab49">
+          <input id="labBudget" class="input small-input" type="number" min="50" max="2000" value="450" title="注入预算 token">
+          <button class="btn" id="labContext">生成注入预览</button>
+        </div>
+      </div>
+      <div class="split-2">
+        <div id="labResults" class="lab-results"></div>
+        <div id="labContextBox" class="panel context-box"><div class="empty">点击“生成注入预览”查看模型实际会看到的记忆索引</div></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-audit">
+      <div class="page-head">
+        <div><div class="eyebrow">AUDIT</div><h2>审计与运行状态</h2></div>
+        <div class="row gap"><button class="btn small" id="auditRefresh">刷新</button></div>
+      </div>
+      <div class="audit-grid">
+        <div class="panel"><div class="panel-title">注入日志</div><div id="injectLog" class="table-wrap"></div></div>
+        <div class="panel"><div class="panel-title">任务队列</div><div id="jobLog" class="table-wrap"></div></div>
+        <div class="panel"><div class="panel-title">最近活动</div><div id="activityLog" class="table-wrap"></div></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <div class="page-head">
+        <div><div class="eyebrow">SETTINGS</div><h2>设置与维护</h2></div>
+      </div>
+      <div class="settings-grid" id="settingsGrid"></div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav" id="bottomNav">
+    <button data-view="galaxy" class="active">银河</button>
+    <button data-view="memories">记忆</button>
+    <button data-view="sessions">会话</button>
+    <button data-view="search">检索</button>
+    <button data-view="audit">审计</button>
+    <button data-view="settings">设置</button>
+  </nav>
+</div>
+
+<div id="drawer" class="drawer">
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer-panel" id="drawerPanel"></aside>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/static/galaxy.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

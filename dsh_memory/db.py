@@ -1,0 +1,177 @@
+"""SQLite schema and connection helpers."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'global',
+    scope_label TEXT,
+    content TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_json TEXT NOT NULL DEFAULT '{}',
+    importance REAL NOT NULL DEFAULT 0.6,
+    state TEXT NOT NULL DEFAULT 'normal',
+    due_at INTEGER,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    valid_from INTEGER NOT NULL,
+    valid_until INTEGER,
+    superseded_by INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL,
+    embedding BLOB,
+    embed_model TEXT,
+    embed_dim INTEGER,
+    token_count INTEGER NOT NULL DEFAULT 0,
+    half_life_days REAL NOT NULL DEFAULT 30,
+    archived INTEGER NOT NULL DEFAULT 0,
+    deleted_at INTEGER,
+    extra_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mem_scope ON memories(scope, deleted_at, valid_until);
+CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
+CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_state ON memories(state, archived);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    tokens,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+    from_id INTEGER NOT NULL,
+    to_id INTEGER NOT NULL,
+    relation TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (from_id, to_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_links_to ON memory_links(to_id);
+
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'topic',
+    created_at INTEGER NOT NULL,
+    UNIQUE(name, kind)
+);
+CREATE TABLE IF NOT EXISTS memory_entities (
+    memory_id INTEGER NOT NULL,
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    title TEXT,
+    scope TEXT,
+    cwd TEXT,
+    started_at INTEGER,
+    ended_at INTEGER,
+    last_turn INTEGER,
+    summary TEXT,
+    source TEXT NOT NULL DEFAULT 'dsh',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    user_text TEXT NOT NULL DEFAULT '',
+    assistant_text TEXT NOT NULL DEFAULT '',
+    scope TEXT,
+    cwd TEXT,
+    created_at INTEGER NOT NULL,
+    processed INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(session_id, turn)
+);
+CREATE INDEX IF NOT EXISTS idx_turns_processed ON turns(processed, created_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    run_after INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, run_after, priority);
+
+CREATE TABLE IF NOT EXISTS inject_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    turn INTEGER,
+    step INTEGER,
+    memory_ids TEXT NOT NULL DEFAULT '[]',
+    tokens INTEGER NOT NULL DEFAULT 0,
+    ratio REAL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inject_created ON inject_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity(created_at DESC);
+"""
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+    conn.commit()
+
+
+def meta_get(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+

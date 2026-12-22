@@ -1,0 +1,23 @@
+# dsh-memory plugin bundle patch.
+- insert:
+    - id: dsh-memory
+      name: dsh-memory-plugin
+      config:
+        # Python worker (memory store + embeddings + dashboard + job queue)
+        httpHost: 0.0.0.0
+        httpPort: 3847
+        injectEnabled: true
+        captureEnabled: true
+        # 0 = follow the worker setting (dashboard → 设置 → 注入预算)
+        budgetTokens: 0
+    - id: mcp-memory
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: memory
+        transport: stdio
+        command: python3
+        args: ['-m', 'dsh_memory', 'mcp']
+        env:
+          PYTHONUNBUFFERED: '1'
+        toolCallTimeoutMs: 120000
+        startupTimeoutMs: 30000

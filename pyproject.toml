@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsh-memory"
+version = "0.1.0"
+description = "Local offline long-term memory and knowledge base for DeepSeek Harness"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "onnxruntime>=1.17",
+    "tokenizers>=0.15",
+    "zstandard>=0.22",
+    "pypdf>=4",
+]
+
+[project.optional-dependencies]
+llm = ["llama-cpp-python>=0.3"]
+
+[project.scripts]
+dsh-memory = "dsh_memory.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dsh_memory*"]
+
