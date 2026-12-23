@@ -160,7 +160,7 @@
       sorted.forEach((node, idx) => {
         const id = Number(node.id);
         const rank = n > 1 ? idx / (n - 1) : 0;
-        const isCore = node.pinned || node.kind === "core";
+        const isCore = node.pinned || node.block === "core" || node.kind === "core";
         let r, y;
         if (isCore) {
           r = 18 + hash01(id * 3 + 7) * 105;
@@ -316,7 +316,7 @@
         const spr = spriteFor(info.color);
         const weight = Number(node.importance || 0.5) * 2.5 * (1 + 0.5 * Math.log1p(node.use_count || 0));
         let size = (0.95 + Math.sqrt(Math.max(0, weight)) * 0.62) * Math.min(2.1, Math.max(0.7, p.s * 900)) * (0.5 + 0.6 * Math.min(1, r));
-        if (node.pinned || node.kind === "core") size *= 1.3;
+        if (node.pinned || node.block === "core" || node.kind === "core") size *= 1.3;
         size = Math.max(0.9, Math.min(7, size));
         ctx.globalAlpha = Math.min(1, alpha * 0.92);
         const d = size * 4.0;
@@ -334,7 +334,7 @@
           ctx.arc(p.x, p.y, size * 1.7 + 2, 0, Math.PI * 2);
           ctx.stroke();
           labels.push({ p, node, priority: isSel ? 100 : isHover ? 90 : isMatch ? 80 : 50 });
-        } else if (showLabels && (node.pinned || node.kind === "core") && p.s > 0.18 && alpha > 0.3) {
+        } else if (showLabels && (node.pinned || node.block === "core" || node.kind === "core") && p.s > 0.18 && alpha > 0.3) {
           labels.push({ p, node, priority: 10 });
         }
       }
@@ -349,7 +349,7 @@
         ctx.font = "11px system-ui, -apple-system, 'Noto Sans SC', sans-serif";
         ctx.textBaseline = "middle";
         for (const l of labels.slice(0, maxLabels)) {
-          const text = (l.node.kind === "core" ? "★ " : "") + (l.node.summary || "").slice(0, 26);
+          const text = (l.node.kind === "core" || l.node.block === "core" ? "★ " : "") + (l.node.summary || "").slice(0, 26);
           if (!text) continue;
           const tw = ctx.measureText(text).width;
           let lx = l.p.x + 9, ly = l.p.y - 9;

@@ -42,6 +42,13 @@ PROJECT_SIGNAL_RE = re.compile(
 SCAR_RE = re.compile(r"(教训|再也别|不要再犯|记住这次|疤痕|踩坑)")
 PROMISE_RE = re.compile(r"(答应|承诺|保证|我会在|我会把|到.{0,8}(?:前|之前).{0,8}(?:完成|给你|发你))")
 QUESTION_TAIL_RE = re.compile(r"[?？]\s*$")
+QUESTION_RE = re.compile(
+    r"(吗|呢|什么|怎么|如何|哪些|哪个|为什么|是否|能不能|可不可以|是不是|有没有)"
+)
+ASSISTANT_META_RE = re.compile(
+    r"(我会|我可以|接下来|让我|正在|已经|需要先|现在|建议你|你可以|你可以先|"
+    r"最省事|不妨|试试|如果|比如|例如|建议|可以先|可以再)"
+)
 NOISE_RE = re.compile(
     r"(这个|那个|这里|那里|上面|下面|前面|后面|刚才|刚刚|画面|截图|评论区|你刚才|"
     r"继续这样|先这样|原文|第.{1,3}期|视频|封面|字幕|剪辑|"
@@ -96,6 +103,8 @@ def extract_candidates(
         explicit = bool(EXPLICIT_RE.search(s))
         if QUESTION_TAIL_RE.search(s) and not explicit:
             continue
+        if QUESTION_RE.search(s) and not explicit:
+            continue
         if NOISE_RE.search(s) and not explicit:
             continue
         kind_info = _classify(s, explicit or explicit_msg)
@@ -112,7 +121,12 @@ def extract_candidates(
             continue
         seen.add(h)
         scope, label = _scope_for(kind, cwd, content)
+        has_identifier = bool(
+            any(k in ("url", "repo", "path", "file", "port") for _, k in textutil.extract_entities(content))
+        )
         tags = ["auto"] + (["explicit"] if explicit else [])
+        if has_identifier:
+            tags.append("identifier")
         if kind == "core":
             if IDENTITY_RE.search(content):
                 tags.append("identity")
@@ -126,6 +140,9 @@ def extract_candidates(
                 "scope": scope,
                 "scope_label": label,
                 "importance": importance,
+                "quality": min(1.0, (0.82 if explicit else 0.7) + (0.08 if has_identifier else 0.0)),
+                "confidence": 0.85 if explicit else 0.72,
+                "pinned": bool(EXPLICIT_RE.search(s)),
                 "state": state,
                 "tags": tags,
             }
@@ -138,7 +155,9 @@ def extract_candidates(
                 continue
             if QUESTION_TAIL_RE.search(s):
                 continue
-            if not (DECISION_RE.search(s) or PROCEDURE_RE.search(s) or SCAR_RE.search(s)):
+            if not (DECISION_RE.search(s) or SCAR_RE.search(s)):
+                continue
+            if ASSISTANT_META_RE.search(s):
                 continue
             # Skip lines that are clearly meta narration about the assistant itself.
             if re.search(r"(我会|我可以|接下来|让我|正在|已经|需要先|现在)", s):
@@ -156,6 +175,9 @@ def extract_candidates(
                     "scope": scope,
                     "scope_label": label,
                     "importance": 0.62,
+                    "quality": 0.58,
+                    "confidence": 0.62,
+                    "pinned": False,
                     "state": "normal",
                     "tags": ["auto", "assistant"],
                 }
@@ -180,7 +202,10 @@ def apply_candidates(
                 tags=c.get("tags"),
                 source=source or {},
                 importance=c.get("importance", 0.6),
+                quality=c.get("quality"),
+                confidence=c.get("confidence", 0.7),
                 state=c.get("state", "normal"),
+                pinned=bool(c.get("pinned", False)),
                 dedupe=True,
                 dedupe_sim=0.95,
             )

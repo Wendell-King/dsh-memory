@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -18,6 +19,17 @@ from .embed import blob_to_vec, get_embedder, vec_to_blob
 MS_DAY = 86_400_000
 KINDS = ("core", "fact", "decision", "todo", "procedure", "episode", "doc")
 STATES = ("normal", "pending", "scar", "promise")
+BLOCKS = ("core", "working", "episodic", "reference")
+BLOCK_ALIASES = {
+    "long": "core",
+    "static": "core",
+    "dynamic": "working",
+    "working": "working",
+    "episode": "episodic",
+    "episodic": "episodic",
+    "doc": "reference",
+    "reference": "reference",
+}
 KIND_ALIASES = {
     "preference": "core",
     "identity": "core",
@@ -53,6 +65,48 @@ def canonical_kind(kind: str | None) -> str:
     return k
 
 
+def block_for_kind(kind: str | None) -> str:
+    k = canonical_kind(kind)
+    if k == "core":
+        return "core"
+    if k == "episode":
+        return "episodic"
+    if k == "doc":
+        return "reference"
+    return "working"
+
+
+def canonical_block(block: str | None, kind: str | None = None) -> str:
+    b = (block or "").strip().lower()
+    b = BLOCK_ALIASES.get(b, b)
+    return b if b in BLOCKS else block_for_kind(kind)
+
+
+REPLACEMENT_RE = re.compile(
+    r"(改成|改为|不再|现在用|换成|更新为|以后用|替换|替代|不再使用|不用了|"
+    r"instead\b|no longer|switch to|replace(?:d)? with|now use)",
+    re.I,
+)
+
+
+def quality_default(kind: str, source_role: str = "") -> float:
+    """Fallback write-time quality when a caller does not supply a score."""
+    k = canonical_kind(kind)
+    if k == "core":
+        return 0.78
+    if k in ("decision", "procedure"):
+        return 0.72
+    if k == "episode":
+        return 0.55
+    if k == "doc":
+        return 0.62
+    if source_role in ("llm-distill", "mcp-tool", "dashboard"):
+        return 0.68
+    if source_role in ("assistant", "auto"):
+        return 0.58
+    return 0.65
+
+
 def _json_loads(s: str | None, default):
     try:
         return json.loads(s) if s else default
@@ -85,6 +139,10 @@ class MemoryStore:
         self._vec_data_version: int | None = None
         self._vec_dirty = True
         self._last_errors: list[str] = []
+        if db.meta_get(self.conn, "entities_backfilled") is None:
+            self.backfill_entities()
+            db.meta_set(self.conn, "entities_backfilled", "1")
+            self.conn.commit()
 
     # ---------------------------------------------------------------- settings
     def setting(self, key: str, default: str | None = None) -> str | None:
@@ -193,23 +251,92 @@ class MemoryStore:
             (memory_id, " ".join(tokens)),
         )
 
-    def _link_entities(self, memory_id: int, tags: list[str], now: int) -> None:
-        for tag in tags[:12]:
-            name = str(tag).strip().lstrip("#")
-            if not name:
+    def _link_entities(self, memory_id: int, tags: list[str], content: str, now: int) -> list[int]:
+        entities: list[tuple[str, str]] = [(str(t).strip().lstrip("#"), "tag") for t in tags[:16]]
+        entities.extend(textutil.extract_entities(content))
+        seen: set[tuple[str, str]] = set()
+        linked: list[int] = []
+        for name, kind in entities:
+            name = str(name).strip().lstrip("#")
+            if not name or (name.lower(), kind) in seen:
                 continue
+            seen.add((name.lower(), kind))
             self.conn.execute(
-                "INSERT OR IGNORE INTO entities(name, kind, created_at) VALUES(?, 'tag', ?)",
-                (name, now),
+                "INSERT OR IGNORE INTO entities(name, kind, created_at) VALUES(?, ?, ?)",
+                (name, kind, now),
             )
             row = self.conn.execute(
-                "SELECT id FROM entities WHERE name=? AND kind='tag'", (name,)
+                "SELECT id FROM entities WHERE lower(name)=lower(?) AND kind=?",
+                (name, kind),
             ).fetchone()
             if row:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO memory_entities(memory_id, entity_id) VALUES(?, ?)",
                     (memory_id, row["id"]),
                 )
+                linked.append(int(row["id"]))
+        return linked
+
+    def _link_entity_neighbors(
+        self, memory_id: int, entity_ids: list[int], scope: str, now: int, limit: int = 5
+    ) -> None:
+        generic = {
+            "auto", "llm", "explicit", "preference", "identity", "assistant",
+            "identifier", "session-summary",
+        }
+        useful = [
+            eid for eid in entity_ids
+            if self.conn.execute(
+                "SELECT name FROM entities WHERE id=?", (eid,)
+            ).fetchone()["name"].lower() not in generic
+        ]
+        if not useful:
+            return
+        qmarks = ",".join("?" for _ in useful)
+        rows = self.conn.execute(
+            f"SELECT me.memory_id AS id, COUNT(*) AS n FROM memory_entities me "
+            f"JOIN memories m ON m.id=me.memory_id "
+            f"WHERE me.entity_id IN ({qmarks}) AND me.memory_id!=? "
+            f"AND m.deleted_at IS NULL AND m.scope=? "
+            f"AND m.valid_from<=? AND (m.valid_until IS NULL OR m.valid_until>?) "
+            f"GROUP BY me.memory_id ORDER BY n DESC, m.updated_at DESC LIMIT ?",
+            [*useful, memory_id, scope, now, now, limit],
+        ).fetchall()
+        for row in rows:
+            other = int(row["id"])
+            self.conn.execute(
+                "INSERT OR IGNORE INTO memory_links(from_id, to_id, relation, created_at) "
+                "VALUES(?, ?, 'entity_related', ?)",
+                (memory_id, other, now),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO memory_links(from_id, to_id, relation, created_at) "
+                "VALUES(?, ?, 'entity_related', ?)",
+                (other, memory_id, now),
+            )
+
+    def _entity_ids_for_query(self, query: str) -> set[int]:
+        names = {n.lower() for n, _ in textutil.extract_entities(query)}
+        # Query terms can also be plain tags without an explicit entity syntax.
+        names.update(t.lower() for t in textutil.fts_tokens(query) if len(t) > 1)
+        if not names:
+            return set()
+        qmarks = ",".join("?" for _ in names)
+        rows = self.conn.execute(
+            f"SELECT id FROM entities WHERE lower(name) IN ({qmarks})",
+            list(names),
+        ).fetchall()
+        return {int(r["id"]) for r in rows}
+
+    def _entity_overlap(self, memory_id: int, entity_ids: set[int]) -> float:
+        if not entity_ids:
+            return 0.0
+        qmarks = ",".join("?" for _ in entity_ids)
+        row = self.conn.execute(
+            f"SELECT COUNT(*) AS n FROM memory_entities WHERE memory_id=? AND entity_id IN ({qmarks})",
+            [memory_id, *entity_ids],
+        ).fetchone()
+        return min(1.0, float(row["n"] or 0) / max(1.0, float(min(4, len(entity_ids)))))
 
     def _neighbors(self, memory_id: int, vector: np.ndarray, scope: str, now: int, limit: int = 5) -> None:
         ids, mat = self._vectors()
@@ -245,6 +372,107 @@ class MemoryStore:
             if added >= limit:
                 break
 
+    def _supersede_pair(self, old_id: int, new_id: int, now: int, reason: str = "replacement") -> None:
+        self.conn.execute(
+            "UPDATE memories SET valid_until=?, superseded_by=?, updated_at=? "
+            "WHERE id=? AND deleted_at IS NULL",
+            (now, new_id, now, old_id),
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO memory_links(from_id, to_id, relation, created_at) "
+            "VALUES(?, ?, 'supersedes', ?)",
+            (new_id, old_id, now),
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO memory_links(from_id, to_id, relation, created_at) "
+            "VALUES(?, ?, 'superseded_by', ?)",
+            (old_id, new_id, now),
+        )
+        self.conn.execute(
+            "INSERT INTO activity(kind, detail_json, created_at) VALUES('memory_superseded', ?, ?)",
+            (json.dumps({"old_id": old_id, "new_id": new_id, "reason": reason}, ensure_ascii=False), now),
+        )
+
+    def _maybe_supersede(
+        self, memory_id: int, content: str, kind: str, scope: str, vector: np.ndarray, now: int
+    ) -> list[int]:
+        """Mark an older, highly similar fact as replaced when the new text
+        contains an explicit replacement cue ("改成", "no longer", ...).
+
+        The cue is what keeps this from being an aggressive near-duplicate
+        merge: merely talking about the same topic never invalidates history.
+        """
+        if not REPLACEMENT_RE.search(content):
+            return []
+        candidates: dict[int, float] = {}
+        ids, mat = self._vectors()
+        if ids.size and mat.size and mat.shape[1] == vector.shape[0]:
+            sims = mat @ vector
+            for idx in np.argsort(-sims)[:8]:
+                candidates[int(ids[idx])] = float(sims[idx])
+        for other, _rank in list(self._lexical_ranking(content).items())[:8]:
+            candidates.setdefault(int(other), 0.0)
+        new_terms = set(textutil.fts_tokens(content))
+        replaced: list[int] = []
+        for other, sim in sorted(candidates.items(), key=lambda kv: -kv[1])[:12]:
+            if other == memory_id:
+                continue
+            row = self.conn.execute(
+                "SELECT id, kind, block, content, valid_until, superseded_by FROM memories "
+                "WHERE id=? AND deleted_at IS NULL AND scope=?",
+                (other, scope),
+            ).fetchone()
+            if row is None or row["valid_until"] is not None or row["superseded_by"] is not None:
+                continue
+            if row["kind"] != kind and row["block"] != canonical_block(None, kind):
+                continue
+            old_terms = set(textutil.fts_tokens(row["content"] or ""))
+            overlap = len(old_terms & new_terms) / max(1, len(new_terms))
+            if sim < 0.86 and overlap < 0.45:
+                continue
+            self._supersede_pair(other, memory_id, now)
+            replaced.append(other)
+            if len(replaced) >= 3:
+                break
+        return replaced
+
+    def supersede(self, old_id: int, new_id: int, reason: str = "manual") -> bool:
+        if old_id == new_id:
+            return False
+        old = self.conn.execute(
+            "SELECT id, valid_until, superseded_by FROM memories WHERE id=? AND deleted_at IS NULL",
+            (old_id,),
+        ).fetchone()
+        new = self.conn.execute(
+            "SELECT id FROM memories WHERE id=? AND deleted_at IS NULL", (new_id,)
+        ).fetchone()
+        if old is None or new is None:
+            return False
+        self._supersede_pair(old_id, new_id, now_ms(), reason)
+        self.conn.commit()
+        self._vec_dirty = True
+        return True
+
+    def backfill_entities(self) -> int:
+        """Re-extract graph entities for memories created before graph support."""
+        rows = self.conn.execute(
+            "SELECT id, tags_json, content, scope FROM memories WHERE deleted_at IS NULL"
+        ).fetchall()
+        now = now_ms()
+        count = 0
+        for row in rows:
+            ids = self._link_entities(
+                int(row["id"]), _json_loads(row["tags_json"], []), row["content"], now
+            )
+            if ids:
+                self._link_entity_neighbors(
+                    int(row["id"]), ids, row["scope"], now
+                )
+            count += 1
+        self.conn.commit()
+        self.log_activity("entities_backfilled", {"count": count})
+        return count
+
     def add_memory(
         self,
         content: str,
@@ -255,6 +483,9 @@ class MemoryStore:
         tags: Iterable[str] | None = None,
         source: dict[str, Any] | None = None,
         importance: float = 0.6,
+        block: str | None = None,
+        quality: float | None = None,
+        confidence: float = 0.7,
         state: str = "normal",
         due_at: int | None = None,
         pinned: bool = False,
@@ -262,6 +493,7 @@ class MemoryStore:
         extra: dict[str, Any] | None = None,
         dedupe: bool = True,
         dedupe_sim: float = 0.96,
+        supersede: bool = True,
     ) -> dict[str, Any]:
         content = textutil.clean_text(content)
         if not content:
@@ -275,6 +507,13 @@ class MemoryStore:
         if state not in STATES:
             state = "normal"
         now = now_ms()
+        source = source or {}
+        source_role = str(source.get("role") or "")
+        block = canonical_block(block, kind)
+        if quality is None:
+            quality = quality_default(kind, source_role)
+        quality = max(0.0, min(1.0, float(quality)))
+        confidence = max(0.0, min(1.0, float(confidence)))
         tags = [str(t).strip().lstrip("#") for t in (tags or []) if str(t).strip()]
         for t in textutil.hashtags(content):
             if t not in tags:
@@ -306,7 +545,6 @@ class MemoryStore:
                         out["duplicate"] = True
                         return out
         summary = textutil.truncate(summary or textutil.first_line(content, 120), 160)
-        source = source or {}
         extra = extra or {}
         emb_model = getattr(self.embedder, "name", None) if vec is not None else None
         emb_dim = int(vec.shape[0]) if vec is not None else None
@@ -314,15 +552,16 @@ class MemoryStore:
             """
             INSERT INTO memories(
                 kind, scope, scope_label, content, summary, tags_json, source_json,
-                importance, state, due_at, pinned, valid_from, created_at, updated_at,
-                content_hash, embedding, embed_model, embed_dim, token_count,
+                importance, block, quality, confidence, state, due_at, pinned,
+                valid_from, created_at, updated_at, content_hash, embedding,
+                embed_model, embed_dim, token_count,
                 half_life_days, extra_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 kind, scope, scope_label, content, summary, json.dumps(tags, ensure_ascii=False),
                 json.dumps(source, ensure_ascii=False), float(max(0.0, min(1.0, importance))),
-                state, due_at, 1 if pinned else 0, now, now, now, chash,
+                block, quality, confidence, state, due_at, 1 if pinned else 0, now, now, now, chash,
                 vec_to_blob(vec) if vec is not None else None, emb_model, emb_dim,
                 textutil.estimate_tokens(content), float(half_life_days),
                 json.dumps(extra, ensure_ascii=False),
@@ -330,9 +569,13 @@ class MemoryStore:
         )
         mid = int(cur.lastrowid)
         self._insert_fts(mid, content, summary, tags)
-        self._link_entities(mid, tags, now)
+        entity_ids = self._link_entities(mid, tags, content, now)
         if vec is not None:
             self._neighbors(mid, vec, scope, now)
+            if supersede:
+                self._maybe_supersede(mid, content, kind, scope, vec, now)
+        if entity_ids:
+            self._link_entity_neighbors(mid, entity_ids, scope, now)
         self.conn.execute(
             "INSERT INTO activity(kind, detail_json, created_at) VALUES('memory_added', ?, ?)",
             (json.dumps({"id": mid, "kind": kind, "scope": scope}, ensure_ascii=False), now),
@@ -367,7 +610,8 @@ class MemoryStore:
     def update_memory(self, memory_id: int, **fields) -> dict[str, Any] | None:
         allowed = {
             "content", "summary", "kind", "scope", "scope_label", "importance",
-            "state", "due_at", "pinned", "archived", "half_life_days", "tags", "extra",
+            "block", "quality", "confidence", "state", "due_at", "pinned",
+            "archived", "half_life_days", "tags", "extra",
         }
         sets, args = [], []
         now = now_ms()
@@ -380,6 +624,14 @@ class MemoryStore:
             args.append(textutil.content_hash(fields.get("scope") or self._get_scope(memory_id), content))
         if "kind" in fields:
             fields["kind"] = canonical_kind(fields["kind"])
+        if "block" in fields:
+            fields["block"] = canonical_block(fields["block"], fields.get("kind"))
+        for numeric, lo, hi in (("quality", 0.0, 1.0), ("confidence", 0.0, 1.0)):
+            if numeric in fields:
+                try:
+                    fields[numeric] = max(lo, min(hi, float(fields[numeric])))
+                except (TypeError, ValueError):
+                    fields.pop(numeric, None)
         if "tags" in fields:
             tags = [str(t).strip().lstrip("#") for t in (tags or []) if str(t).strip()]
             fields["tags_json"] = json.dumps(tags, ensure_ascii=False)
@@ -407,10 +659,19 @@ class MemoryStore:
         args.append(now)
         args.append(memory_id)
         self.conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id=?", args)
-        if content is not None:
+        if content is not None or "summary" in fields or "tags" in fields:
             row = self.conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
             if row:
-                self._insert_fts(memory_id, row["content"], row["summary"], _json_loads(row["tags_json"], []))
+                self._insert_fts(
+                    memory_id, row["content"], row["summary"], _json_loads(row["tags_json"], [])
+                )
+                if content is not None:
+                    self.conn.execute(
+                        "DELETE FROM memory_entities WHERE memory_id=?", (memory_id,)
+                    )
+                    self._link_entities(
+                        memory_id, _json_loads(row["tags_json"], []), row["content"], now
+                    )
         self.conn.commit()
         self._vec_dirty = True
         return self.get(memory_id)
@@ -458,6 +719,7 @@ class MemoryStore:
         offset: int = 0,
         scope: str | None = None,
         kind: str | None = None,
+        block: str | None = None,
         state: str | None = None,
         query: str | None = None,
         include_archived: bool = True,
@@ -475,6 +737,9 @@ class MemoryStore:
         if kind:
             where.append("kind=?")
             args.append(canonical_kind(kind))
+        if block:
+            where.append("block=?")
+            args.append(canonical_block(block))
         if state:
             where.append("state=?")
             args.append(state)
@@ -519,18 +784,24 @@ class MemoryStore:
         top_k: int = 8,
         scope: str | None = None,
         kinds: list[str] | None = None,
+        block: str | None = None,
         current_scope: str | None = None,
         include_archived: bool = False,
         include_other_scopes: bool = True,
         min_similarity: float | None = None,
+        min_relevance: float | None = None,
         mmr_lambda: float = 0.0,
         now: int | None = None,
+        as_of: int | None = None,
     ) -> list[dict[str, Any]]:
         query = (query or "").strip()
         if not query:
             return []
-        now = now or now_ms()
+        now = as_of or now or now_ms()
         top_k = max(1, min(50, int(top_k)))
+        qterms = textutil.query_terms(query)
+        qentities = self._entity_ids_for_query(query)
+        query_norm = re.sub(r"\s+", "", query.lower())
         vec = self.embed_one(query)
         dense_rank: dict[int, int] = {}
         dense_sim: dict[int, float] = {}
@@ -550,11 +821,12 @@ class MemoryStore:
         qmarks = ",".join("?" for _ in cand_ids)
         rows = self.conn.execute(
             f"SELECT * FROM memories WHERE id IN ({qmarks}) AND deleted_at IS NULL "
-            "AND (valid_until IS NULL OR valid_until > ?)",
-            [*cand_ids, now],
+            "AND valid_from <= ? AND (valid_until IS NULL OR valid_until > ?)",
+            [*cand_ids, now, now],
         ).fetchall()
         results: list[dict[str, Any]] = []
         kind_set = {canonical_kind(k) for k in kinds} if kinds else None
+        block_filter = canonical_block(block) if block else None
         for row in rows:
             d = row_to_dict(row)
             if d["archived"] and not include_archived:
@@ -564,6 +836,8 @@ class MemoryStore:
             if not include_other_scopes and current_scope and d["scope"] not in (current_scope, "global"):
                 continue
             if kind_set and d["kind"] not in kind_set:
+                continue
+            if block_filter and d.get("block") != block_filter:
                 continue
             dr = dense_rank.get(d["id"])
             lr = lex_rank.get(d["id"])
@@ -578,23 +852,121 @@ class MemoryStore:
             if lr:
                 rrf += 0.65 / (60 + lr)
             base = (rrf / 0.027) * 1.0  # rank-1 in both lists ≈ 1.0
+            doc_terms = set(
+                textutil.fts_tokens(
+                    " ".join([d.get("content") or "", d.get("summary") or "", " ".join(d.get("tags") or [])])
+                )
+            )
+            coverage = (len(qterms & doc_terms) / len(qterms)) if qterms else 0.0
+            exact = bool(query_norm and query_norm in re.sub(r"\s+", "", (d.get("content") or "").lower()))
+            semantic_floor = self.setting_float("search_min_semantic", 0.45)
+            if not exact and sim < semantic_floor and coverage < 0.25:
+                # A dense ranking always has a "top" item, even when every
+                # embedding is a poor match.  Do not let rank alone turn a
+                # low-similarity, low-overlap item into a recalled memory.
+                continue
+            entity_overlap = self._entity_overlap(d["id"], qentities)
+            quality = float(d.get("quality") or 0.6)
+            confidence = float(d.get("confidence") or 0.7)
+            block_mult = {"core": 1.08, "working": 1.0, "episodic": 0.93, "reference": 0.95}.get(
+                d.get("block") or "working", 1.0
+            )
             sw = self._scope_weight(d["scope"], current_scope)
             state_mult = 1.15 if d["pinned"] else (1.1 if d["state"] == "scar" else (1.05 if d["state"] == "pending" else 1.0))
             heat = self.heat(d, now)
             heat_mult = 0.85 + 0.15 * min(1.5, heat / 2.5)
-            score = base * sw * state_mult * heat_mult
+            rerank = (
+                0.55 * min(1.0, base)
+                + 0.25 * coverage
+                + 0.12 * entity_overlap
+                + 0.05 * quality
+                + 0.03 * confidence
+                + (0.06 if exact else 0.0)
+            )
+            score = rerank * sw * state_mult * heat_mult * block_mult
             d.update(
                 {
                     "score": round(score, 4),
                     "rrf": round(base, 4),
+                    "rerank": round(rerank, 4),
                     "dense_sim": round(sim, 4),
                     "lex_rank": lr,
                     "dense_rank": dr,
+                    "lexical_coverage": round(coverage, 4),
+                    "entity_overlap": round(entity_overlap, 4),
+                    "exact_match": exact,
+                    "block": d.get("block") or "working",
                     "heat": round(heat, 3),
                 }
             )
             results.append(d)
         results.sort(key=lambda x: x["score"], reverse=True)
+        floor = min_relevance if min_relevance is not None else self.setting_float("search_min_relevance", 0.28)
+        if floor > 0:
+            results = [r for r in results if r["score"] >= floor or r.get("exact_match") or r["pinned"]]
+        # One-hop graph expansion from the strongest seeds.  This is deliberately
+        # shallow and low-weight: it improves recall for linked project facts
+        # without letting similarity neighbors dominate the ranking.
+        if results:
+            existing = {r["id"] for r in results}
+            extra: list[dict[str, Any]] = []
+            for seed in results[:3]:
+                links = self.conn.execute(
+                    "SELECT to_id, relation FROM memory_links WHERE from_id=? "
+                    "AND relation IN ('similar','related','entity_related','supersedes') LIMIT 3",
+                    (seed["id"],),
+                ).fetchall()
+                for link in links:
+                    other = int(link["to_id"])
+                    if other in existing:
+                        continue
+                    row = self.conn.execute(
+                        "SELECT * FROM memories WHERE id=? AND deleted_at IS NULL "
+                        "AND valid_from<=? AND (valid_until IS NULL OR valid_until>?)",
+                        (other, now, now),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    d = row_to_dict(row)
+                    if d["archived"] and not include_archived:
+                        continue
+                    if scope and d["scope"] != scope:
+                        continue
+                    if not include_other_scopes and current_scope and d["scope"] not in (current_scope, "global"):
+                        continue
+                    if kind_set and d["kind"] not in kind_set:
+                        continue
+                    if block_filter and d.get("block") != block_filter:
+                        continue
+                    score = seed["score"] * 0.38
+                    if floor > 0 and score < floor:
+                        continue
+                    d.update(
+                        {
+                            "score": round(score, 4),
+                            "via_graph": True,
+                            "graph_from": seed["id"],
+                            "graph_relation": link["relation"],
+                            "rerank": round(score, 4),
+                            "rrf": 0.0,
+                            "dense_sim": 0.0,
+                            "lex_rank": None,
+                            "dense_rank": None,
+                            "lexical_coverage": 0.0,
+                            "entity_overlap": 0.0,
+                            "exact_match": False,
+                            "block": d.get("block") or "working",
+                            "heat": round(self.heat(d, now), 3),
+                        }
+                    )
+                    extra.append(d)
+                    existing.add(other)
+                    if len(extra) >= 2:
+                        break
+                if len(extra) >= 2:
+                    break
+            results.extend(extra)
+            results.sort(key=lambda x: x["score"], reverse=True)
         if len(results) > 1 and mmr_lambda > 0:
             results = self._mmr(results, vec, top_k, mmr_lambda)
         else:
@@ -647,12 +1019,13 @@ class MemoryStore:
         lines: list[str] = []
         used: list[dict[str, Any]] = []
         tokens_used = 0
+        core_budget = min(budget, max(48, int(budget * 0.45)))
         # Stable core block: pinned/core memories in global + current project.
         # These are the smallest, most stable part of the injected index.
         now = now_ms()
         core_rows = self.conn.execute(
             "SELECT * FROM memories WHERE deleted_at IS NULL AND archived=0 AND "
-            "(valid_until IS NULL OR valid_until > ?) AND (pinned=1 OR kind='core') AND "
+            "(valid_until IS NULL OR valid_until > ?) AND (pinned=1 OR block='core') AND "
             "(scope='global' OR scope=?) ORDER BY pinned DESC, importance DESC LIMIT 6",
             (now, current_scope or ""),
         ).fetchall()
@@ -663,7 +1036,7 @@ class MemoryStore:
                 continue
             line = f"- [core·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
             t = textutil.estimate_tokens(line)
-            if tokens_used + t > budget:
+            if tokens_used + t > core_budget:
                 continue
             lines.append(line)
             used.append(r)
@@ -675,7 +1048,7 @@ class MemoryStore:
                 continue
             if r["score"] < min_score:
                 continue
-            if r["dense_sim"] < min_sim and r["lex_rank"] is None:
+            if r["dense_sim"] < min_sim and r["lex_rank"] is None and not r.get("via_graph"):
                 continue
             line = f"- [{r['kind']}·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
             t = textutil.estimate_tokens(line)
@@ -714,6 +1087,17 @@ class MemoryStore:
         by_state = {r["state"]: r["n"] for r in c.execute(
             "SELECT state, COUNT(*) AS n FROM memories WHERE deleted_at IS NULL GROUP BY state"
         )}
+        by_block = {r["block"]: r["n"] for r in c.execute(
+            "SELECT block, COUNT(*) AS n FROM memories WHERE deleted_at IS NULL GROUP BY block"
+        )}
+        superseded = c.execute(
+            "SELECT COUNT(*) AS n FROM memories WHERE deleted_at IS NULL AND superseded_by IS NOT NULL"
+        ).fetchone()["n"]
+        quality_avg = c.execute(
+            "SELECT COALESCE(AVG(quality),0) AS q FROM memories WHERE deleted_at IS NULL"
+        ).fetchone()["q"]
+        entity_count = c.execute("SELECT COUNT(*) AS n FROM entities").fetchone()["n"]
+        link_count = c.execute("SELECT COUNT(*) AS n FROM memory_links").fetchone()["n"]
         vecs = c.execute(
             "SELECT COUNT(*) AS n FROM memories WHERE embedding IS NOT NULL AND deleted_at IS NULL"
         ).fetchone()["n"]
@@ -748,6 +1132,11 @@ class MemoryStore:
             "by_kind": by_kind,
             "by_scope": by_scope,
             "by_state": by_state,
+            "by_block": by_block,
+            "superseded": superseded,
+            "quality_avg": round(float(quality_avg or 0), 3),
+            "entities": entity_count,
+            "links": link_count,
             "jobs": jobs,
             "inject_calls": inject["n"],
             "inject_tokens": inject["t"],

@@ -59,6 +59,8 @@
         <div id="kindDist"></div>
         <div class="panel-title mt">状态（当前推演）</div>
         <div id="stateDist" class="state-dist"></div>
+        <div class="panel-title mt">记忆块</div>
+        <div id="blockDist" class="state-dist"></div>
         <div class="panel-title mt">作用域</div>
         <div id="scopeDist" class="scope-dist"></div>
         <div class="panel-title mt">数据源</div>
@@ -84,6 +86,7 @@
         <div class="row gap wrap">
           <input id="memSearch" class="input" placeholder="关键词过滤…">
           <select id="memKind" class="input"><option value="">全部类别</option></select>
+          <select id="memBlock" class="input"><option value="">全部记忆块</option></select>
           <select id="memState" class="input">
             <option value="">全部状态</option><option value="normal">普通</option>
             <option value="pending">未闭环</option><option value="scar">疤痕</option><option value="promise">承诺</option>
@@ -110,12 +113,13 @@
     <section class="view" id="view-search">
       <div class="page-head">
         <div><div class="eyebrow">RETRIEVAL LAB</div><h2>检索与注入预览</h2></div>
-        <div class="hint">向量 + BM25 混合检索，查看排序、相似度与自动注入预算</div>
+        <div class="hint">向量 + BM25 + 实体/覆盖重排，查看记忆块、质量与自动注入预算</div>
       </div>
       <div class="panel search-panel">
         <div class="row gap wrap">
           <input id="labQuery" class="input grow" placeholder="输入一个问题，例如：记忆看板端口是多少？">
           <select id="labKind" class="input"><option value="">全部类别</option></select>
+          <select id="labBlock" class="input"><option value="">全部记忆块</option></select>
           <input id="labTop" class="input small-input" type="number" min="1" max="20" value="8" title="top_k">
           <button class="btn primary" id="labGo">检索</button>
         </div>

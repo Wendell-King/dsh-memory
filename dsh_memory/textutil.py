@@ -100,3 +100,57 @@ def first_line(text: str, limit: int = 100) -> str:
 def hashtags(text: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"(?<![\w#])#([\w\u4e00-\u9fff-]{1,24})", text or "")))
 
+
+def query_terms(text: str) -> set[str]:
+    """Terms used for query coverage: CJK bigrams and ASCII words.
+
+    Single CJK characters are purposefully excluded: they create a lot of
+    accidental overlap for names such as "马斯克" and make a no-result query
+    look relevant.  Fall back to the normal FTS tokens for one-character
+    queries.
+    """
+    toks = [t for t in fts_tokens(text) if len(t) > 1 or re.fullmatch(r"[a-z0-9]", t)]
+    return set(toks) or set(fts_tokens(text))
+
+
+def extract_entities(text: str) -> list[tuple[str, str]]:
+    """Extract small, high-signal entities for the lightweight graph layer.
+
+    This is deliberately conservative.  It keeps identifiers that matter for
+    later recall (URLs, repositories, paths, filenames, ports, explicit terms)
+    and leaves general prose to the vector index.
+    """
+    s = text or ""
+    found: list[tuple[str, str]] = []
+
+    def add(name: str, kind: str) -> None:
+        name = name.strip().strip("`'\"()[]{}<>.,;，。；：:）】")
+        if name and name.lower() not in {n.lower() for n, _ in found}:
+            found.append((name, kind))
+
+    for t in hashtags(s):
+        add(t, "tag")
+    for m in re.finditer(r"https?://[^\s<>()\[\]{}\"']+", s, re.I):
+        add(m.group(0).rstrip(".,;，。；)"), "url")
+    for m in re.finditer(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", s, re.I):
+        add(m.group(1).rstrip(".,;，。；)"), "repo")
+    for m in re.finditer(r"(?<![\w.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\w.-])", s):
+        name = m.group(1)
+        first, second = name.split("/", 1)
+        if "." not in first and not name.startswith(("/", "./", "../")) and not re.search(
+            r"\.(?:py|js|ts|json|md|gguf|onnx)$", name, re.I
+        ):
+            add(name, "repo")
+    for m in re.finditer(r"(?<![\w.-])((?:~|\.{0,2})?/(?:[\w.@+-]+/){0,8}[\w.@+-]+)", s):
+        name = m.group(1)
+        if len(name) > 1:
+            add(name, "path")
+    for m in re.finditer(r"\b[\w.-]+\.(?:py|js|ts|tsx|json|yml|yaml|md|sh|toml|ini|conf|db|sqlite|gguf|onnx)\b", s, re.I):
+        add(m.group(0), "file")
+    for m in re.finditer(r"(?:端口|port)\s*[:=：]?\s*(\d{2,5})\b", s, re.I):
+        add("port:" + m.group(1), "port")
+    for m in re.finditer(r"`([^`]{2,80})`", s):
+        add(m.group(1), "term")
+    for m in re.finditer(r"\b(?:[A-Z]{2,}[A-Z0-9_-]*|[A-Z][a-z]+(?:[A-Z][a-z]+)+)\b", s):
+        add(m.group(0), "term")
+    return found

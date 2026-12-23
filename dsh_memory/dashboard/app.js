@@ -5,6 +5,8 @@
   const $$ = (s, root) => Array.from((root || document).querySelectorAll(s));
   const G = window.MemoryGalaxy;
   const KINDS = G.KINDS, KIND_KEYS = G.KIND_KEYS;
+  const BLOCK_LABEL = { core: "核心块", working: "工作块", episodic: "情节块", reference: "参考块" };
+  const BLOCK_KEYS = Object.keys(BLOCK_LABEL);
 
   const state = {
     view: "galaxy",
@@ -71,6 +73,11 @@
     return (includeAll ? `<option value="">全部类别</option>` : "") +
       KIND_KEYS.map((k) => `<option value="${k}">${KINDS[k].label} · ${k}</option>`).join("");
   }
+  function blockLabel(b) { return BLOCK_LABEL[b] || b || "工作块"; }
+  function blockOptions(includeAll) {
+    return (includeAll ? `<option value="">全部记忆块</option>` : "") +
+      BLOCK_KEYS.map((b) => `<option value="${b}">${BLOCK_LABEL[b]} · ${b}</option>`).join("");
+  }
 
   // ------------------------------------------------------------ top stats
   async function loadStats() {
@@ -81,6 +88,8 @@
         `<span class="pill">记忆<b>${st.total}</b></span>`,
         `<span class="pill">活跃<b>${st.active}</b></span>`,
         `<span class="pill">向量<b>${st.with_vector}</b></span>`,
+        `<span class="pill">质量<b>${Number(st.quality_avg || 0).toFixed(2)}</b></span>`,
+        `<span class="pill">替代<b>${st.superseded || 0}</b></span>`,
         `<span class="pill">注入 token<b>${st.inject_tokens || 0}</b></span>`,
       ].join("");
       return st;
@@ -191,9 +200,10 @@
     if (!data) return;
     const nodes = data.nodes || [];
     const now = data.now || Date.now();
-    const byKind = {}, byState = { vivid: 0, faded: 0, trace: 0, gone: 0 }, byScope = {};
+    const byKind = {}, byState = { vivid: 0, faded: 0, trace: 0, gone: 0 }, byScope = {}, byBlock = {};
     for (const n of nodes) {
       byKind[n.kind] = (byKind[n.kind] || 0) + 1;
+      byBlock[n.block || "working"] = (byBlock[n.block || "working"] || 0) + 1;
       byState[G.stateOf(G.retentionAt(n, state.days, now))]++;
       const sc = n.scope_label || n.scope || "global";
       byScope[sc] = (byScope[sc] || 0) + 1;
@@ -201,7 +211,7 @@
     const active = nodes.filter((n) => state.kindFilter.has(n.kind)).length;
     $("#galaxyStats").innerHTML = [
       ["星点", nodes.length], ["命中", active],
-      ["核心", nodes.filter((n) => n.pinned || n.kind === "core").length],
+      ["核心", nodes.filter((n) => n.pinned || n.block === "core" || n.kind === "core").length],
       ["清晰", byState.vivid],
     ].map(([a, b]) => `<div class="gstat"><b>${b}</b><span>${a}</span></div>`).join("");
     $("#kindDist").innerHTML = KIND_KEYS.map((k) =>
@@ -211,6 +221,9 @@
     $("#stateDist").innerHTML = Object.entries(byState).map(([k, v]) =>
       `<div><span>${G.STATE_LABEL[k]}</span><b>${v}</b></div>`
     ).join("");
+    $("#blockDist").innerHTML = BLOCK_KEYS.map((b) =>
+      `<div><span>${BLOCK_LABEL[b]}</span><b>${byBlock[b] || 0}</b></div>`
+    ).join("");
     const scopes = Object.entries(byScope).sort((a, b) => b[1] - a[1]).slice(0, 8);
     $("#scopeDist").innerHTML = scopes.map(([s, n]) =>
       `<div class="srow"><span>${esc(s)}</span><span>${n}</span></div>`
@@ -219,6 +232,7 @@
     $("#galaxySource").innerHTML =
       `数据库 <b>${esc(st.home || "~/.dsh/memory")}</b><br>` +
       `嵌入 <b>${esc(st.embed_model || "lexical-only")}</b> · ${st.with_vector || 0} 条向量<br>` +
+      `实体 <b>${st.entities || 0}</b> · 关联 <b>${st.links || 0}</b><br>` +
       `本地 LLM <b>${st.llm_model_exists ? "已就绪" : "未下载"}</b>`;
     $("#galaxyQuick").innerHTML =
       `<button class="btn small" id="gqRefresh">刷新</button>` +
@@ -243,15 +257,24 @@
     sel.innerHTML = kindOptions(withAll);
     sel.value = cur;
   }
+  function populateBlockSelect(sel, withAll) {
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = blockOptions(withAll);
+    sel.value = cur;
+  }
   async function loadMem(page) {
     state.memPage = page;
     populateKindSelect($("#memKind"), true);
+    populateBlockSelect($("#memBlock"), true);
     const q = encodeURIComponent($("#memSearch").value.trim());
     const kind = $("#memKind").value;
+    const block = $("#memBlock").value;
     const st = $("#memState").value;
     const arch = $("#memArchived").checked ? "1" : "0";
     const data = await api(`/api/memories?limit=${state.memLimit}&offset=${page * state.memLimit}` +
-      `&q=${q}&kind=${encodeURIComponent(kind)}&state=${encodeURIComponent(st)}&archived=${arch}`);
+      `&q=${q}&kind=${encodeURIComponent(kind)}&block=${encodeURIComponent(block)}` +
+      `&state=${encodeURIComponent(st)}&archived=${arch}`);
     state.memTotal = data.total;
     renderMemList(data.items);
     renderMemPager();
@@ -269,6 +292,7 @@
           <div class="mem-meta">
             <span>#${m.id}</span>
             <span style="color:${info.color}">${info.label}</span>
+            <span>${esc(blockLabel(m.block))}</span>
             <span>${esc(m.scope_label || m.scope)}</span>
             <span>热度 ${m.heat}</span>
             <span>${m.state === "pending" ? "未闭环" : m.state === "scar" ? "疤痕" : m.state === "promise" ? "承诺" : "普通"}</span>
@@ -346,6 +370,7 @@
   // ------------------------------------------------------------ search lab
   function initLab() {
     populateKindSelect($("#labKind"), true);
+    populateBlockSelect($("#labBlock"), true);
     if (initLab._bound) return;
     initLab._bound = true;
     $("#labGo").addEventListener("click", labSearch);
@@ -357,8 +382,10 @@
     if (!q) { toast("先输入检索内容"); return; }
     const top = Number($("#labTop").value) || 8;
     const kinds = $("#labKind").value;
+    const block = $("#labBlock").value;
     const scope = $("#labScope").value.trim();
     const data = await api(`/api/search?q=${encodeURIComponent(q)}&top_k=${top}&kinds=${encodeURIComponent(kinds)}` +
+      `&block=${encodeURIComponent(block)}` +
       `&scope=${encodeURIComponent(scope)}&current_scope=${encodeURIComponent(scope)}`);
     const box = $("#labResults");
     const results = data.results || [];
@@ -369,6 +396,7 @@
       return `<div class="result-card" data-id="${r.id}">
         <div class="row gap"><span class="mem-dot" style="background:${info.color};color:${info.color}"></span>
           <b style="color:${info.color}">${info.label}</b><span class="hint">${esc(r.scope_label || r.scope)}</span>
+          <span class="hint">${esc(blockLabel(r.block))}</span>
           <span class="hint" style="margin-left:auto">#${r.id}</span></div>
         <div class="mem-content" style="margin-top:6px">${esc(r.summary || r.content)}</div>
         <div class="score-row">
@@ -376,6 +404,9 @@
           <span>score ${Number(r.score).toFixed(3)}</span>
           <span>向量 ${Number(r.dense_sim).toFixed(3)}</span>
           <span>BM25 ${r.lex_rank ? "rank " + r.lex_rank : "—"}</span>
+          <span>覆盖 ${Number(r.lexical_coverage || 0).toFixed(2)}</span>
+          <span>实体 ${Number(r.entity_overlap || 0).toFixed(2)}</span>
+          <span>质量 ${Number(r.quality || 0).toFixed(2)}</span>
           <span>热度 ${r.heat}</span>
           <span>${r.state}</span>
         </div>
@@ -445,6 +476,8 @@
         <label class="field">最多注入条数<input class="input" data-key="inject_top_k" value="${esc(s.inject_top_k || "5")}"></label>
         <label class="field">最低相关分数<input class="input" data-key="inject_min_score" value="${esc(s.inject_min_score || "0.35")}"></label>
         <label class="field">最低向量相似度<input class="input" data-key="inject_min_sim" value="${esc(s.inject_min_sim || "0.5")}"></label>
+        <label class="field">检索最低重排分数<input class="input" data-key="search_min_relevance" value="${esc(s.search_min_relevance || "0.28")}"></label>
+        <label class="field">语义最低相似度<input class="input" data-key="search_min_semantic" value="${esc(s.search_min_semantic || "0.45")}"></label>
         <label class="field">本地 LLM 蒸馏（Qwen）
           <select class="input" data-key="llm_enabled">
             <option value="1" ${String(s.llm_enabled ?? "1") === "1" ? "selected" : ""}>开启（后台整理，较慢）</option>
@@ -498,6 +531,9 @@
       const m = await api("/api/memory/" + id);
       const info = G.kindInfo(m.kind);
       const tags = (m.tags || []).map((t) => `<span class="tag">#${esc(t)}</span>`).join(" ");
+      const entities = (m.entities || []).slice(0, 20).map((e) =>
+        `<span class="tag">${esc(e.kind)}:${esc(e.name)}</span>`
+      ).join(" ");
       const links = (m.links || []).map((l) =>
         `<div><a href="#" data-link="${l.id}">#${l.id}</a> · ${esc(l.relation)} · ${esc((l.summary || "").slice(0, 60))}</div>`
       ).join("") || "无";
@@ -509,6 +545,7 @@
         <textarea id="editContent" class="input" style="width:100%;min-height:150px;resize:vertical">${esc(m.content)}</textarea>
         <div class="row gap wrap mt">
           <select id="editKind" class="input">${kindOptions(false)}</select>
+          <select id="editBlock" class="input">${blockOptions(false)}</select>
           <select id="editState" class="input">
             <option value="normal">普通</option><option value="pending">未闭环</option>
             <option value="scar">疤痕</option><option value="promise">承诺</option>
@@ -517,8 +554,11 @@
         </div>
         <dl class="meta-grid">
           <dt>状态</dt><dd>${m.pinned ? "📌 已钉住" : "未钉住"} · 热度 ${m.heat} · 使用 ${m.use_count} 次</dd>
+          <dt>记忆块</dt><dd>${esc(blockLabel(m.block))} · 质量 ${Number(m.quality || 0).toFixed(2)} · 置信 ${Number(m.confidence || 0).toFixed(2)}</dd>
+          <dt>失效</dt><dd>${m.superseded_by ? `已被 <a href="#" data-link="${m.superseded_by}">#${m.superseded_by}</a> 替代` : (m.valid_until ? `有效期至 ${fmtTime(m.valid_until)}` : "有效")}</dd>
           <dt>创建</dt><dd>${fmtTime(m.created_at)}</dd>
           <dt>标签</dt><dd>${tags || "—"}</dd>
+          <dt>实体</dt><dd>${entities || "—"}</dd>
           <dt>来源</dt><dd>${esc(JSON.stringify(m.source || {}))}</dd>
           <dt>关联</dt><dd>${links}</dd>
         </dl>
@@ -530,11 +570,13 @@
       $("#drawer").classList.add("open");
       $("#drawerClose").onclick = closeDrawer;
       $("#editKind").value = m.kind;
+      $("#editBlock").value = m.block || "working";
       $("#editState").value = m.state;
       $("#saveMem").onclick = async () => {
         await postJSON(`/api/memory/${m.id}`, {
           content: $("#editContent").value,
           kind: $("#editKind").value,
+          block: $("#editBlock").value,
           state: $("#editState").value,
           importance: Number($("#editImp").value) || 0.6,
         });
@@ -569,6 +611,7 @@
       <label class="field">内容<textarea id="newContent" class="input" style="width:100%;min-height:150px" placeholder="例如：用户偏好简洁直接的回复"></textarea></label>
       <div class="row gap wrap">
         <select id="newKind" class="input">${kindOptions(false)}</select>
+        <select id="newBlock" class="input"><option value="">按类别推断</option>${blockOptions(false)}</select>
         <input id="newScope" class="input grow" value="global" placeholder="global 或 project:<id>">
       </div>
       <div class="row gap wrap mt">
@@ -588,6 +631,7 @@
       try {
         await postJSON("/api/add", {
           content, kind: $("#newKind").value, scope: $("#newScope").value.trim() || "global",
+          block: $("#newBlock").value || null,
           tags: $("#newTags").value.split(",").map((x) => x.trim()).filter(Boolean),
           importance: Number($("#newImp").value) || 0.7,
         });
@@ -622,7 +666,7 @@
     $("#drawerBackdrop").addEventListener("click", closeDrawer);
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
     $("#addMemoryBtn").addEventListener("click", openAdd);
-    ["memSearch", "memKind", "memState", "memArchived"].forEach((id) =>
+    ["memSearch", "memKind", "memBlock", "memState", "memArchived"].forEach((id) =>
       $("#" + id).addEventListener("input", () => loadMem(0)));
     $("#auditRefresh").addEventListener("click", loadAudit);
     populateKindSelect($("#memKind"), true);

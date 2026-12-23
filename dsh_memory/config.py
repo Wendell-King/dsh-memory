@@ -58,6 +58,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "inject_top_k": "5",
     "inject_min_score": "0.45",
     "inject_min_sim": "0.55",
+    "search_min_relevance": "0.28",
+    "search_min_semantic": "0.45",
     "retention_half_life_days": "30",
     "archive_after_days": "14",
     "archive_below_heat": "0.6",

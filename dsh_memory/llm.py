@@ -91,7 +91,7 @@ def build_prompt(turns: list[dict[str, Any]], current_scope: str, current_label:
 ---END---
 
 请输出一个紧凑的 JSON 对象，结构如下：
-{{"summary":"80字以内的会话摘要，说明用户想做什么、结论/决定/待办", "memories":[{{"kind":"core|fact|decision|todo|procedure","content":"一条独立成句、以后脱离本会话也能看懂的长期记忆","importance":0.0到1.0,"scope":"global|project","state":"normal|pending|scar|promise"}}]}}
+{{"summary":"80字以内的会话摘要，说明用户想做什么、结论/决定/待办", "memories":[{{"kind":"core|fact|decision|todo|procedure","content":"一条独立成句、以后脱离本会话也能看懂的长期记忆","importance":0.0到1.0,"confidence":0.0到1.0,"scope":"global|project","state":"normal|pending|scar|promise"}}]}}
 
 规则：
 1. 只收录长期有用、明确、稳定的信息：用户身份与偏好、事实、决定、待办、经验/流程。
@@ -100,7 +100,10 @@ def build_prompt(turns: list[dict[str, Any]], current_scope: str, current_label:
 4. state：普通为 normal；明确未完成的待办为 pending；不可再犯的教训为 scar；有明确承诺/到期的为 promise。
 5. 每条 content 独立成句，不要用"他/这个/上面"等依赖上下文的指代；最多 4 条，只保留最有长期价值的。
 6. 如果没有任何值得记忆的内容，memories 输出空数组。
-7. 绝不输出任何密钥、令牌、密码、验证码。"""
+7. 绝不输出任何密钥、令牌、密码、验证码。
+8. 只记录用户明确表达或确认的长期事实/偏好/决定；不要记录助手自己的建议、推测、过程叙述、反问或“你可以……”之类的话。
+9. 如果信息包含 URL、仓库名、文件路径、端口、版本号、命令等硬标识符，必须在 content 中完整保留，不要只写概括。
+10. 对一次性的新闻、股价、临时问答不要建立长期记忆；无法确定是否稳定时降低 confidence，宁缺毋滥。"""
 
 
 class LocalLLM:
@@ -194,6 +197,11 @@ class LocalLLM:
             except (TypeError, ValueError):
                 importance = 0.6
             importance = max(0.0, min(1.0, importance))
+            try:
+                confidence = float(m.get("confidence", 0.7))
+            except (TypeError, ValueError):
+                confidence = 0.7
+            confidence = max(0.0, min(1.0, confidence))
             scope = str(m.get("scope") or "global")
             if scope.startswith("project:"):
                 final_scope, label = scope, current_label
@@ -212,6 +220,9 @@ class LocalLLM:
                     "scope": final_scope,
                     "scope_label": label,
                     "importance": importance,
+                    "quality": 0.68,
+                    "confidence": confidence,
+                    "pinned": False,
                     "state": state,
                     "tags": tags,
                 }

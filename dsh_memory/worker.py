@@ -287,6 +287,8 @@ class Service:
                         scope_label=cand.get("scope_label"), summary=cand.get("summary"),
                         tags=cand.get("tags"), source={"session_id": session_id, "role": "llm-distill"},
                         importance=cand.get("importance", 0.6), state=cand.get("state", "normal"),
+                        quality=cand.get("quality"), confidence=cand.get("confidence", 0.7),
+                        pinned=bool(cand.get("pinned", False)),
                         dedupe=True, dedupe_sim=0.90,
                     )
                     if not row.get("duplicate"):
@@ -535,6 +537,7 @@ class Service:
                 res = self.store.search(
                     str(p.get("query") or ""), top_k=int(p.get("top_k") or 6),
                     scope=p.get("scope") or None, kinds=p.get("kinds") or None,
+                    block=p.get("block") or None,
                     current_scope=p.get("current_scope"), include_archived=bool(p.get("include_archived")),
                 )
             return {"results": res}
@@ -736,7 +739,8 @@ class HttpHandler(BaseHTTPRequestHandler):
             if path == "/api/memories":
                 res = s.list_memories(
                     limit=int(q1("limit", "50")), offset=int(q1("offset", "0")),
-                    scope=q1("scope"), kind=q1("kind"), state=q1("state"),
+                    scope=q1("scope"), kind=q1("kind"), block=q1("block"),
+                    state=q1("state"),
                     query=q1("q"), include_archived=q1("archived", "1") != "0",
                     include_deleted=q1("deleted", "0") == "1",
                     pinned=True if q1("pinned", "0") == "1" else None,
@@ -756,6 +760,13 @@ class HttpHandler(BaseHTTPRequestHandler):
                     (mid,),
                 ).fetchall()
                 row["links"] = [dict(x) for x in links]
+                ents = s.conn.execute(
+                    "SELECT e.name, e.kind FROM memory_entities me "
+                    "JOIN entities e ON e.id=me.entity_id WHERE me.memory_id=? "
+                    "ORDER BY e.kind, e.name LIMIT 40",
+                    (mid,),
+                ).fetchall()
+                row["entities"] = [dict(x) for x in ents]
                 self._json(row)
                 return
             if path == "/api/search":
@@ -763,6 +774,7 @@ class HttpHandler(BaseHTTPRequestHandler):
                 kinds = [k.strip() for k in (q1("kinds", "") or "").split(",") if k.strip()] or None
                 res = s.search(
                     query, top_k=int(q1("top_k", "8")), kinds=kinds, scope=q1("scope"),
+                    block=q1("block"),
                     current_scope=q1("current_scope"), include_archived=q1("archived", "0") == "1",
                     mmr_lambda=0.0,
                 )
@@ -781,6 +793,7 @@ class HttpHandler(BaseHTTPRequestHandler):
                     "budget": res["budget"],
                     "memories": [
                         {"id": m["id"], "kind": m["kind"], "summary": m["summary"],
+                         "block": m.get("block"), "quality": m.get("quality"),
                          "score": m.get("score", 0.0), "dense_sim": m.get("dense_sim", 0.0)}
                         for m in res["memories"]
                     ],
@@ -790,7 +803,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                 limit = int(q1("limit", "6000"))
                 now = now_ms()
                 rows = s.conn.execute(
-                    "SELECT id,kind,scope,scope_label,summary,importance,state,pinned,created_at,"
+                    "SELECT id,kind,scope,scope_label,summary,importance,block,quality,confidence,"
+                    "state,pinned,created_at,"
                     "use_count,archived,valid_until,half_life_days,due_at FROM memories WHERE deleted_at IS NULL "
                     "AND (valid_until IS NULL OR valid_until > ?) ORDER BY created_at DESC LIMIT ?",
                     (now, limit),
@@ -927,6 +941,9 @@ class HttpHandler(BaseHTTPRequestHandler):
                         summary=body.get("summary"), tags=body.get("tags") or [],
                         source={"role": "dashboard"},
                         importance=float(body.get("importance", 0.7)),
+                        block=body.get("block") or None,
+                        quality=body.get("quality"),
+                        confidence=float(body.get("confidence", 0.7)),
                         state=body.get("state") or "normal",
                         pinned=bool(body.get("pinned", False)),
                     )
@@ -936,7 +953,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                     mid = int(path.rsplit("/", 1)[1])
                     fields = {k: v for k, v in body.items() if k in (
                         "content", "kind", "scope", "scope_label", "summary", "importance",
-                        "state", "due_at", "pinned", "archived", "half_life_days", "tags",
+                        "block", "quality", "confidence", "state", "due_at", "pinned",
+                        "archived", "half_life_days", "tags",
                     )}
                     row = self.svc.store.update_memory(mid, **fields)
                     if not row:

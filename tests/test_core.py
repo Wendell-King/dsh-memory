@@ -80,6 +80,51 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(todo[0]["kind"], "todo")
         self.assertEqual(todo[0]["state"], "pending")
 
+    def test_extraction_quality_and_identifiers(self):
+        self.assertEqual(extract.extract_candidates("很复杂吗，需要我手动操作吗", include_assistant=False), [])
+        self.assertEqual(
+            extract.extract_candidates(
+                "好的。", "最省事的做法是：如果你平时用 Clash Meta，就把它开成全局。", include_assistant=True
+            ),
+            [],
+        )
+        c = extract.extract_candidates(
+            "记住项目仓库是 https://github.com/example/demo。", include_assistant=False
+        )
+        self.assertEqual(len(c), 1)
+        self.assertTrue(c[0]["pinned"])
+        self.assertIn("identifier", c[0]["tags"])
+        self.assertIn("github.com/example/demo", c[0]["content"])
+
+    def test_blocks_and_supersede(self):
+        core = self.store.add_memory("用户偏好简洁直接的回答。", kind="core", importance=0.9)
+        old = self.store.add_memory("项目使用 SQLite 存储记忆。", kind="fact", scope="project:demo")
+        new = self.store.add_memory(
+            "项目不再使用 SQLite，改用 PostgreSQL 存储记忆。", kind="fact", scope="project:demo"
+        )
+        self.assertEqual(core["block"], "core")
+        self.assertEqual(old["block"], "working")
+        old_now = self.store.get(old["id"])
+        self.assertEqual(old_now["superseded_by"], new["id"])
+        self.assertIsNotNone(old_now["valid_until"])
+        self.assertEqual(self.store.stats()["superseded"], 1)
+        results = self.store.search("项目使用什么数据库", scope="project:demo", top_k=5)
+        self.assertIn(new["id"], [r["id"] for r in results])
+        self.assertNotIn(old["id"], [r["id"] for r in results])
+
+    def test_retrieval_precision_and_graph(self):
+        self.store.add_memory("用户偏好简洁直接的回答。", kind="core")
+        self.store.add_memory("项目仓库是 https://github.com/example/demo，端口 3847。", kind="fact", scope="project:demo")
+        self.store.add_memory("演示仓库 github.com/example/demo 使用 bge-m3。", kind="fact", scope="project:demo")
+        self.assertEqual(self.store.search("马斯克 发股份", top_k=5), [])
+        hits = self.store.search("github.com/example/demo", scope="project:demo", top_k=5)
+        self.assertTrue(hits)
+        self.assertTrue(any(r["id"] for r in hits))
+        rows = self.store.conn.execute(
+            "SELECT relation FROM memory_links WHERE relation='entity_related'"
+        ).fetchall()
+        self.assertTrue(rows)
+
     def test_chunking_keeps_heading(self):
         text = "# 标题\n\n段落一\n\n## 子节\n\n" + ("内容" * 500)
         chunks = chunk_text(text, max_chars=300)
@@ -120,4 +165,3 @@ class CoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

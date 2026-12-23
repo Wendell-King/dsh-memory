@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS memories (
     tags_json TEXT NOT NULL DEFAULT '[]',
     source_json TEXT NOT NULL DEFAULT '{}',
     importance REAL NOT NULL DEFAULT 0.6,
+    block TEXT NOT NULL DEFAULT 'working',
+    quality REAL NOT NULL DEFAULT 0.6,
+    confidence REAL NOT NULL DEFAULT 0.7,
     state TEXT NOT NULL DEFAULT 'normal',
     due_at INTEGER,
     pinned INTEGER NOT NULL DEFAULT 0,
@@ -154,12 +157,50 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+    for name, ddl in (
+        ("block", "TEXT NOT NULL DEFAULT 'working'"),
+        ("quality", "REAL NOT NULL DEFAULT 0.6"),
+        ("confidence", "REAL NOT NULL DEFAULT 0.7"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {ddl}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mem_block ON memories(block, archived, deleted_at)"
+    )
     row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if row is None:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
+    else:
+        old = int(row["value"])
+        if old < 2:
+            # Existing memories get a useful default block and quality before
+            # the retrieval layer starts ranking on those fields.
+            conn.execute(
+                "UPDATE memories SET block = CASE "
+                "WHEN pinned=1 OR kind='core' THEN 'core' "
+                "WHEN kind='episode' THEN 'episodic' "
+                "WHEN kind='doc' THEN 'reference' "
+                "ELSE 'working' END"
+            )
+            conn.execute(
+                "UPDATE memories SET quality = CASE "
+                "WHEN kind='core' THEN 0.75 "
+                "WHEN kind='episode' THEN 0.55 "
+                "ELSE 0.6 END"
+            )
+            conn.execute(
+                "UPDATE memories SET confidence = CASE "
+                "WHEN kind='core' THEN 0.8 ELSE 0.7 END"
+            )
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(SCHEMA_VERSION),),
+            )
     conn.commit()
 
 
@@ -174,4 +215,3 @@ def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, value),
     )
-
