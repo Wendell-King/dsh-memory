@@ -479,7 +479,7 @@
       `可用内存 ${m.memory_available_mb == null ? "—" : (Number(m.memory_available_mb) / 1024).toFixed(1) + "GB"} · ` +
       `阈值 CPU≤${t.llm_cpu_max_percent}% / 内存≥${t.llm_mem_min_available_mb}MB · ` +
       `每 ${t.llm_trigger_turns} 轮触发 · ${res.ok ? "当前可运行" : "当前等待：" + res.reason}`;
-    await loadAgentMem();
+    await Promise.all([loadAgentMem(), loadVoice()]);
   }
   async function loadAgentMem() {
     const layer = $("#agentLayer").value;
@@ -508,6 +508,46 @@
     }).join("");
     $$("[data-agent-open]", box).forEach((el) =>
       el.addEventListener("click", () => openDetail(Number(el.dataset.agentOpen))));
+  }
+
+  async function loadVoice() {
+    const data = await api("/api/voice");
+    const p = data.profile || {};
+    $("#voiceMeta").textContent =
+      `版本 v${data.version || 1} · ${data.source === "manual" ? "手动" : "自动"} · ` +
+      `更新 ${fmtTime(data.updated_at)} · 离线规则学习，不调用外部模型`;
+    const rules = p.rules || [];
+    const f = p.features || {};
+    $("#voiceRules").textContent = rules.length
+      ? `当前规则：${rules.join("；")}` +
+        (f.samples ? ` · 样本 ${f.samples} 条，平均 ${f.avg_chars} 字` : "")
+      : "当前规则：暂无。直接说“太 AI 了”“短一点”“别列点”，下一轮就会生效。";
+    const ex = (data.examples || []).filter((e) => e.active).slice(0, 8);
+    const exBox = $("#voiceExamples");
+    exBox.innerHTML = ex.length
+      ? ex.map((e) => `<div class="mem-card">
+          <div class="mem-main">
+            <div class="mem-content">${esc(e.text)}</div>
+            <div class="mem-meta">
+              <span>#${e.id}</span><span>${esc(e.session_id || "")}</span>
+              <span>权重 ${Number(e.weight || 0).toFixed(1)}</span>
+              <button class="btn small" data-voice-disable="${e.id}">停用</button>
+              <button class="btn small" data-voice-delete="${e.id}">删除</button>
+            </div>
+          </div>
+        </div>`).join("")
+      : `<div class="empty">还没有表达样本；继续对话后会自动积累</div>`;
+    const versions = (data.versions || []).slice(0, 5);
+    $("#voiceHistory").innerHTML = versions.length
+      ? "版本历史：" + versions.map((v) =>
+          `<span>v${v.version} ${fmtTime(v.created_at)} ${esc(v.reason || "")}
+           <button class="btn small" data-voice-rollback="${v.version}">回滚</button></span>`
+        ).join(" · ")
+      : "版本历史：暂无";
+    const fb = (data.feedback || []).slice(0, 5);
+    $("#voiceFeedbackLog").textContent = fb.length
+      ? "最近反馈：" + fb.map((x) => `${x.kind}：${String(x.text || "").slice(0, 30)}`).join(" · ")
+      : "最近反馈：暂无";
   }
 
   // ------------------------------------------------------------ settings
@@ -552,6 +592,13 @@
         <label class="field">LLM 最低可用内存（MB）<input class="input" data-key="llm_mem_min_available_mb" value="${esc(s.llm_mem_min_available_mb || "1200")}"></label>
         <label class="field">LLM 检查间隔（秒）<input class="input" data-key="llm_check_interval_seconds" value="${esc(s.llm_check_interval_seconds || "5")}"></label>
         <label class="field">最长等待后强制整理（秒）<input class="input" data-key="llm_max_defer_seconds" value="${esc(s.llm_max_defer_seconds || "600")}"></label>
+        <label class="field">注入声音风格
+          <select class="input" data-key="inject_voice_enabled">
+            <option value="1" ${String(s.inject_voice_enabled ?? "1") === "1" ? "selected" : ""}>开启（离线学习用户表达）</option>
+            <option value="0" ${String(s.inject_voice_enabled ?? "1") === "0" ? "selected" : ""}>关闭</option>
+          </select></label>
+        <label class="field">声音层 token 上限<input class="input" data-key="inject_voice_budget_tokens" value="${esc(s.inject_voice_budget_tokens || "160")}"></label>
+        <label class="field">最多注入示例条数<input class="input" data-key="inject_voice_examples" value="${esc(s.inject_voice_examples || "3")}"></label>
         <button class="btn primary small" id="saveBudget">保存预算</button>
       </div>
       <div class="panel">
@@ -749,6 +796,39 @@
     $("#auditRefresh").addEventListener("click", loadAudit);
     $("#agentRefresh").addEventListener("click", loadAgent);
     $("#agentLayer").addEventListener("change", loadAgentMem);
+    $("#voiceRefresh").addEventListener("click", loadVoice);
+    $("#voiceFeedbackBtn").addEventListener("click", async () => {
+      const input = $("#voiceFeedbackInput");
+      const text = input.value.trim();
+      if (!text) { toast("先写一句风格反馈"); return; }
+      try {
+        await postJSON("/api/voice/feedback", { text });
+        input.value = "";
+        toast("风格纠正已生效");
+        loadVoice();
+      } catch (e) { toast("提交失败：" + e.message); }
+    });
+    $("#voiceExamples").addEventListener("click", async (ev) => {
+      const target = ev.target.closest("button");
+      if (!target) return;
+      try {
+        if (target.dataset.voiceDisable) {
+          await postJSON(`/api/voice/example/${target.dataset.voiceDisable}/active`, { active: false });
+        } else if (target.dataset.voiceDelete) {
+          await postJSON(`/api/voice/example/${target.dataset.voiceDelete}`, {});
+        }
+        loadVoice();
+      } catch (e) { toast("操作失败：" + e.message); }
+    });
+    $("#voiceHistory").addEventListener("click", async (ev) => {
+      const target = ev.target.closest("[data-voice-rollback]");
+      if (!target) return;
+      try {
+        await postJSON("/api/voice/rollback", { version: Number(target.dataset.voiceRollback) });
+        toast("已回滚声音版本");
+        loadVoice();
+      } catch (e) { toast("回滚失败：" + e.message); }
+    });
     $("#saveAgent").addEventListener("click", async () => {
       try {
         await postJSON("/api/agent/profile", {
@@ -760,6 +840,13 @@
         toast("人格档案已保存");
         loadAgent();
       } catch (e) { toast("保存人格失败：" + e.message); }
+    });
+    $("#resetAgentPersona").addEventListener("click", async () => {
+      try {
+        await postJSON("/api/agent/persona/reset", {});
+        toast("已恢复内置人格核心");
+        loadAgent();
+      } catch (e) { toast("恢复失败：" + e.message); }
     });
     populateKindSelect($("#memKind"), true);
     populateKindSelect($("#labKind"), true);

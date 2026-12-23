@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, config, db, extract, resources, textutil
+from . import __version__, config, db, extract, persona, resources, textutil, voice
 from .store import MemoryStore, now_ms, project_scope
 
 MS_DAY = 86_400_000
@@ -63,12 +63,25 @@ class Service:
         self.worker_version = __version__
         self._ensure_defaults()
         self._recover_jobs()
+        self._maybe_backfill_voice()
 
     def _ensure_defaults(self) -> None:
         for k, v in config.DEFAULT_SETTINGS.items():
             if db.meta_get(self.store.conn, k) is None:
                 db.meta_set(self.store.conn, k, v)
         self.store.conn.commit()
+
+    def _maybe_backfill_voice(self) -> None:
+        if db.meta_get(self.store.conn, "voice_backfilled_at") is not None:
+            return
+        row = self.store.conn.execute(
+            "SELECT COUNT(*) AS n FROM turns WHERE user_text != ''"
+        ).fetchone()
+        if not row or not int(row["n"] or 0):
+            return
+        db.meta_set(self.store.conn, "voice_backfilled_at", str(now_ms()))
+        self.store.conn.commit()
+        self.enqueue("voice_backfill", {"limit": 500}, priority=-5)
 
     def _recover_jobs(self) -> None:
         """A previous worker may have died while a job was marked running."""
@@ -173,6 +186,11 @@ class Service:
             self._job_reindex(payload)
         elif kind == "llm_distill_session":
             self._job_llm_distill_session(payload)
+        elif kind == "voice_backfill":
+            result = voice.backfill(
+                self.store, limit_turns=int(payload.get("limit") or 500)
+            )
+            self.store.log_activity("voice_backfilled", result)
         elif kind == "housekeeping":
             self._housekeeping()
         else:
@@ -192,12 +210,21 @@ class Service:
         agent_added = extract.extract_agent_from_turn(
             self.store, session_id, turn, user_text, assistant_text, cwd=cwd
         )
+        voice_result = {}
+        try:
+            voice_result = voice.observe_turn(self.store, session_id, turn, user_text)
+        except Exception as exc:
+            self.store.log_activity(
+                "voice_observe_failed",
+                {"session_id": session_id, "turn": turn, "error": str(exc)[:200]},
+            )
         self.store.log_activity(
             "turn_extracted",
             {
                 "session_id": session_id, "turn": turn, "added": len(added),
                 "ids": [a["id"] for a in added],
                 "agent_added": len(agent_added), "agent_ids": [a["id"] for a in agent_added],
+                "voice": voice_result,
             },
         )
         self._maybe_enqueue_llm(session_id, cwd, turn)
@@ -360,19 +387,17 @@ class Service:
                         "llm_agent_item_failed",
                         {"session_id": session_id, "error": str(exc)[:200]},
                     )
-            persona = str(result.get("agent_persona") or "").strip()
-            if persona:
-                try:
-                    profile = self.store.get_agent_profile()
-                    if profile.get("persona_source") != "manual":
-                        self.store.update_agent_profile(
-                            persona=persona, source="auto", reason="llm reflection"
-                        )
-                except Exception as exc:
-                    self.store.log_activity(
-                        "llm_persona_failed",
-                        {"session_id": session_id, "error": str(exc)[:200]},
-                    )
+            persona_candidate = str(result.get("agent_persona") or "").strip()
+            if persona_candidate:
+                # Reflection may propose a persona core, but never rewrites
+                # "who I am" automatically.  It is kept for audit/review.
+                self.store.log_activity(
+                    "agent_persona_candidate",
+                    {
+                        "session_id": session_id,
+                        "candidate": persona_candidate[:600],
+                    },
+                )
             summary = result.get("summary") or ""
             srow = self.store.conn.execute(
                 "SELECT * FROM sessions WHERE session_id=?", (session_id,)
@@ -872,6 +897,9 @@ class HttpHandler(BaseHTTPRequestHandler):
                     "by_owner": st.get("by_owner", {}),
                 })
                 return
+            if path == "/api/voice":
+                self._json(voice.profile_snapshot(s))
+                return
             if path == "/api/resources":
                 metrics = resources.snapshot(0.2)
                 ok, reason = resources.evaluate(
@@ -951,6 +979,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                 self._json({
                     "query": query, "text": res["text"], "tokens": res["tokens"],
                     "budget": res["budget"],
+                    "mode": res.get("mode"), "mode_label": res.get("mode_label"),
+                    "voice": res.get("voice"),
                     "memories": [
                         {"id": m["id"], "kind": m["kind"], "summary": m["summary"],
                          "block": m.get("block"), "quality": m.get("quality"),
@@ -1122,6 +1152,34 @@ class HttpHandler(BaseHTTPRequestHandler):
                         source="manual",
                     )
                     self._json({"profile": row})
+                    return
+                if path == "/api/agent/persona/reset":
+                    row = self.svc.store.update_agent_profile(
+                        persona=persona.CORE_PERSONA,
+                        reason="reset to built-in persona core",
+                        source="manual",
+                    )
+                    self._json({"profile": row})
+                    return
+                if path == "/api/voice/feedback":
+                    self._json(voice.add_manual_feedback(
+                        self.svc.store, str(body.get("text") or ""),
+                        session_id=str(body.get("session_id") or "manual"),
+                        turn=int(body.get("turn") or 0),
+                    ))
+                    return
+                if path.startswith("/api/voice/example/"):
+                    payload = path.rsplit("/", 1)[1]
+                    if payload.endswith("/active"):
+                        eid = int(payload.rsplit("/", 2)[-2])
+                        self._json(voice.set_example_active(
+                            self.svc.store, eid, bool(body.get("active", True))
+                        ))
+                    else:
+                        self._json(voice.delete_example(self.svc.store, int(payload)))
+                    return
+                if path == "/api/voice/rollback":
+                    self._json(voice.rollback(self.svc.store, int(body.get("version") or 1)))
                     return
                 if path.startswith("/api/memory/"):
                     mid = int(path.rsplit("/", 1)[1])

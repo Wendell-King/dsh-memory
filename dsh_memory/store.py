@@ -13,7 +13,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from . import config, db, textutil
+from . import config, db, persona, textutil, voice
 from .embed import blob_to_vec, get_embedder, vec_to_blob
 
 MS_DAY = 86_400_000
@@ -1208,8 +1208,10 @@ class MemoryStore:
         agent_id: str = MAIN_AGENT,
         include_agent: bool = True,
     ) -> dict[str, Any]:
-        budget = int(budget_tokens or self.setting_int("inject_budget_tokens", 450))
-        budget = max(32, min(budget, self.setting_int("inject_max_tokens", 600)))
+        requested_budget = int(budget_tokens or self.setting_int("inject_budget_tokens", 450))
+        requested_budget = max(32, requested_budget)
+        hard_max = self.setting_int("inject_max_tokens", 600)
+        mode = persona.select_mode(query)
         top_k = top_k or self.setting_int("inject_top_k", 5)
         min_score = self.setting_float("inject_min_score", 0.35)
         min_sim = self.setting_float("inject_min_sim", 0.5)
@@ -1219,17 +1221,46 @@ class MemoryStore:
         lines: list[str] = []
         self_lines: list[str] = []
         used: list[dict[str, Any]] = []
-        tokens_used = 0
         profile = self.get_agent_profile(agent_id) if include_agent else None
+        core_tokens = 0
         if include_agent and profile is not None:
-            self_budget = min(budget, max(40, int(budget * 0.30)))
             identity = f"你是{profile.get('name') or '主 Agent'}"
             if profile.get("role"):
                 identity += f"（{profile['role']}）"
             identity += "。"
-            persona = textutil.truncate(profile.get("persona") or "", 500)
-            self_lines.append(identity + (("\n" + persona) if persona else ""))
-            self_tokens = textutil.estimate_tokens(self_lines[0])
+            persona_text = textutil.truncate(profile.get("persona") or "", 500)
+            self_lines.append(
+                identity
+                + (("\n" + persona_text) if persona_text else "")
+                + "\n" + persona.mode_line(mode)
+            )
+            core_tokens = textutil.estimate_tokens(self_lines[0])
+        # The stable persona core is not squeezed out by dynamic memory.
+        # If a very small budget is requested, raise it to fit the core; the
+        # hard ceiling is raised accordingly for this request only.
+        budget = max(requested_budget, core_tokens + 32) if core_tokens else requested_budget
+        budget = max(32, min(budget, max(hard_max, budget)))
+        tokens_used = core_tokens
+        voice_block: dict[str, Any] = {"text": "", "tokens": 0, "version": 0}
+        if include_agent and self.setting_int("inject_voice_enabled", 1):
+            remaining = max(0, budget - core_tokens)
+            voice_budget = max(0, min(
+                self.setting_int("inject_voice_budget_tokens", 160),
+                int(remaining * 0.45),
+            ))
+            if voice_budget >= 24:
+                voice_block = voice.render_context(
+                    self,
+                    budget_tokens=voice_budget,
+                    max_examples=self.setting_int("inject_voice_examples", 3),
+                )
+                if voice_block.get("text"):
+                    vtok = int(voice_block.get("tokens") or 0)
+                    tokens_used += vtok
+        memory_budget = max(0, budget - tokens_used)
+        if include_agent and profile is not None:
+            self_budget = max(0, min(memory_budget, int(memory_budget * 0.35)))
+            self_used = 0
             self_rows = self.conn.execute(
                 "SELECT * FROM memories WHERE deleted_at IS NULL AND archived=0 AND "
                 "(valid_until IS NULL OR valid_until > ?) AND owner_type='agent' "
@@ -1243,18 +1274,18 @@ class MemoryStore:
                     continue
                 line = f"- [self] {textutil.truncate(r.get('summary') or r.get('content') or '', 110)}"
                 t = textutil.estimate_tokens(line)
-                if self_tokens + t > self_budget:
+                if self_used + t > self_budget:
                     continue
                 self_lines.append(line)
-                self_tokens += t
+                self_used += t
+                tokens_used += t
                 used.append(r)
-            tokens_used += self_tokens
+            memory_budget = max(0, budget - tokens_used)
         core_budget = min(
-            max(0, budget - tokens_used),
-            max(48, int(budget * (0.25 if include_agent else 0.45))),
+            memory_budget,
+            max(24, int(memory_budget * (0.35 if include_agent else 0.45))),
         )
         # Stable core block: pinned/core memories in global + current project.
-        # These are the smallest, most stable part of the injected index.
         core_rows = self.conn.execute(
             "SELECT * FROM memories WHERE deleted_at IS NULL AND archived=0 AND "
             "(valid_until IS NULL OR valid_until > ?) AND (pinned=1 OR block='core') AND "
@@ -1301,6 +1332,8 @@ class MemoryStore:
         parts: list[str] = []
         if self_lines:
             parts.append("<agent-self>\n" + "\n".join(self_lines) + "\n</agent-self>")
+        if voice_block.get("text"):
+            parts.append(voice_block["text"])
         if lines:
             parts.append(
                 "<memory-index>\n"
@@ -1314,6 +1347,9 @@ class MemoryStore:
             "tokens": tokens_used,
             "budget": budget,
             "agent_profile": profile,
+            "mode": mode,
+            "mode_label": persona.MODES[mode]["label"],
+            "voice": voice_block,
         }
 
     # ---------------------------------------------------------------- stats

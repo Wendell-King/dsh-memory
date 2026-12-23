@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsh-memory"
-version = "0.3.1"
+version = "0.4.0"
 description = "Local offline long-term memory and knowledge base for DeepSeek Harness"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]

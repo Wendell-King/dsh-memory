@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dsh_memory import extract, resources, textutil
+from dsh_memory import extract, persona, resources, textutil, voice
 from dsh_memory.ingest import chunk_text
 from dsh_memory.mcp_server import McpServer, TOOLS
 from dsh_memory.store import MemoryStore
@@ -66,7 +66,9 @@ class CoreTests(unittest.TestCase):
         self.store.add_memory("用户偏好简洁直接的回复。", kind="core", importance=0.9, pinned=True)
         for i in range(20):
             self.store.add_memory(f"记笔记样本 {i}：这是一条用于测试预算裁剪的记忆内容。", kind="fact")
-        res = self.store.build_context("记笔记样本", budget_tokens=90, top_k=8)
+        res = self.store.build_context(
+            "记笔记样本", budget_tokens=90, top_k=8, include_agent=False
+        )
         self.assertLessEqual(res["tokens"], 90)
         self.assertIn("用户偏好简洁直接的回复", res["text"])
 
@@ -157,18 +159,56 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(r["owner_type"] == "agent" for r in rows))
 
-    def test_agent_persona_auto_and_manual_override(self):
-        p = self.store.update_agent_profile(persona="自动人格一", source="auto")
-        self.assertEqual(p["persona_source"], "auto")
-        self.assertEqual(p["version"], 2)
-        p = self.store.update_agent_profile(persona="自动人格二", source="auto")
-        self.assertEqual(p["version"], 3)
+    def test_builtin_persona_core_and_manual_lock(self):
+        p = self.store.get_agent_profile()
+        self.assertEqual(p["persona"], persona.CORE_PERSONA)
+        self.assertEqual(p["persona_source"], "manual")
+        v = p["version"]
+        p = self.store.update_agent_profile(persona="自动候选", source="auto")
+        self.assertEqual(p["persona"], persona.CORE_PERSONA)
+        self.assertEqual(p["version"], v)
         p = self.store.update_agent_profile(persona="手动人格", source="manual")
         self.assertEqual(p["persona_source"], "manual")
         v = p["version"]
         p = self.store.update_agent_profile(persona="自动覆盖", source="auto")
         self.assertEqual(p["persona"], "手动人格")
         self.assertEqual(p["version"], v)
+
+    def test_persona_modes(self):
+        self.assertEqual(persona.select_mode("重构一下这个模块"), "butler")
+        self.assertEqual(persona.select_mode("启动失败，帮我排查端口"), "field")
+        self.assertEqual(persona.select_mode("删除生产库之前确认一下"), "safety")
+        ctx = self.store.build_context("删除生产库之前确认一下", budget_tokens=400)
+        self.assertIn("当前场景：安全官", ctx["text"])
+        self.assertEqual(ctx["mode"], "safety")
+        self.assertIn(persona.CORE_PERSONA, ctx["text"])
+
+    def test_voice_offline_feedback_and_injection(self):
+        r = voice.observe_turn(self.store, "s1", 1, "太 AI 了，短一点，别列点")
+        self.assertIn("ai_flavor", r["feedback"])
+        snap = voice.profile_snapshot(self.store)
+        self.assertTrue(snap["profile"]["rules"])
+        ctx = self.store.build_context("今天怎么安排", budget_tokens=400)
+        self.assertIn("<voice-style>", ctx["text"])
+        self.assertIn("避免 AI 腔", ctx["text"])
+        self.assertGreater(ctx["voice"]["tokens"], 0)
+
+    def test_voice_examples_and_implicit_threshold(self):
+        r1 = voice.observe_turn(self.store, "s1", 1, "我觉得这个方案还行，先把接口定下来。")
+        self.assertTrue(r1["example_added"])
+        before = voice.profile_snapshot(self.store)["profile"]["rules"]
+        voice.observe_turn(self.store, "s1", 2, "重说")
+        after_one = voice.profile_snapshot(self.store)["profile"]["rules"]
+        self.assertEqual(len(after_one), len(before))
+        voice.observe_turn(self.store, "s1", 3, "重说")
+        after_two = voice.profile_snapshot(self.store)["profile"]["rules"]
+        self.assertGreater(len(after_two), len(after_one))
+        manual = voice.add_manual_feedback(self.store, "以后别这么客气")
+        self.assertIn("manual", manual["applied"])
+        versions = voice.list_versions(self.store)
+        self.assertTrue(versions)
+        rolled = voice.rollback(self.store, versions[-1]["version"])
+        self.assertGreaterEqual(rolled["version"], 2)
 
     def test_llm_resource_gate(self):
         ok, _ = resources.evaluate(

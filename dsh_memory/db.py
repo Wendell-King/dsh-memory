@@ -6,7 +6,9 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+from .persona import CORE_PERSONA
+
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -104,6 +106,46 @@ CREATE TABLE IF NOT EXISTS agent_profile_versions (
     reason TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     UNIQUE(agent_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS agent_voice_profiles (
+    agent_id TEXT PRIMARY KEY,
+    profile_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'auto',
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_voice_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    profile_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'auto',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE(agent_id, version)
+);
+CREATE TABLE IF NOT EXISTS agent_voice_examples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    session_id TEXT,
+    turn INTEGER,
+    text TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0.5,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    UNIQUE(agent_id, session_id, turn, text)
+);
+CREATE TABLE IF NOT EXISTS agent_voice_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    session_id TEXT,
+    turn INTEGER,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    applied_version INTEGER,
+    created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -246,6 +288,43 @@ def init_db(conn: sqlite3.Connection) -> None:
                 "WHEN kind='doc' THEN 'reference' "
                 "ELSE 'user' END"
             )
+        if old < 5:
+            # Persona core + voice layer need room to coexist with memory.
+            for key, old_default, new_default in (
+                ("inject_budget_tokens", "300", "450"),
+                ("inject_max_tokens", "400", "600"),
+            ):
+                mrow = conn.execute(
+                    "SELECT value FROM meta WHERE key=?", (key,)
+                ).fetchone()
+                if mrow is not None and str(mrow["value"]) == old_default:
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, new_default),
+                    )
+            prow = conn.execute(
+                "SELECT * FROM agent_profiles WHERE agent_id='main'"
+            ).fetchone()
+            if prow is not None and (
+                not (prow["persona"] or "").strip()
+                or (prow["persona_source"] or "auto") != "manual"
+            ):
+                now5 = int(time.time() * 1000)
+                conn.execute(
+                    "INSERT OR IGNORE INTO agent_profile_versions"
+                    "(agent_id, version, name, role, persona, reason, created_at) "
+                    "VALUES('main', ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(prow["version"] or 1), prow["name"], prow["role"] or "",
+                        prow["persona"] or "", "snapshot before persona core", now5,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE agent_profiles SET persona=?, persona_source='manual', "
+                    "version=version+1, updated_at=? WHERE agent_id='main'",
+                    (CORE_PERSONA, now5),
+                )
         if old < SCHEMA_VERSION:
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
@@ -254,10 +333,20 @@ def init_db(conn: sqlite3.Connection) -> None:
             )
     now = int(time.time() * 1000)
     conn.execute(
-        "INSERT OR IGNORE INTO agent_profiles(agent_id, name, role, persona, version, created_at, updated_at) "
-        "VALUES('main', '主 Agent', '本地记忆管家', '', 1, ?, ?)",
-        (now, now),
+        "INSERT OR IGNORE INTO agent_profiles"
+        "(agent_id, name, role, persona, persona_source, version, created_at, updated_at) "
+        "VALUES('main', '主 Agent', '本地记忆管家', ?, 'manual', 1, ?, ?)",
+        (CORE_PERSONA, now, now),
     )
+    row = conn.execute(
+        "SELECT persona FROM agent_profiles WHERE agent_id='main'"
+    ).fetchone()
+    if row is not None and not (row["persona"] or "").strip():
+        conn.execute(
+            "UPDATE agent_profiles SET persona=?, persona_source='manual', updated_at=? "
+            "WHERE agent_id='main'",
+            (CORE_PERSONA, now),
+        )
     conn.commit()
 
 

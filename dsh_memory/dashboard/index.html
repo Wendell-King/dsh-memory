@@ -170,6 +170,7 @@
           <label class="field">人格 / 边界 / 风格<textarea id="agentPersona" class="input" style="width:100%;min-height:220px"></textarea></label>
           <div class="row gap wrap">
             <button class="btn primary small" id="saveAgent">保存人格</button>
+            <button class="btn small" id="resetAgentPersona">恢复内置核心</button>
             <span class="hint" id="agentVersion"></span>
           </div>
           <div class="hint" id="agentHistory" style="margin-top:8px"></div>
@@ -189,6 +190,19 @@
           </div>
           <div id="agentMemList" class="list"></div>
         </div>
+      </div>
+      <div class="panel" style="margin-top:12px">
+        <div class="panel-title">声音层（离线自动学习）</div>
+        <div class="hint" id="voiceMeta"></div>
+        <div class="hint" id="voiceRules" style="margin-top:6px"></div>
+        <div class="list" id="voiceExamples" style="margin-top:8px"></div>
+        <div class="row gap wrap mt">
+          <input id="voiceFeedbackInput" class="input" style="min-width:220px;flex:1" placeholder="哪里不像人话？例如：太 AI 了、短一点、别列点">
+          <button class="btn primary small" id="voiceFeedbackBtn">提交风格纠正</button>
+          <button class="btn small" id="voiceRefresh">刷新</button>
+        </div>
+        <div class="hint" id="voiceHistory" style="margin-top:8px"></div>
+        <div class="hint" id="voiceFeedbackLog" style="margin-top:6px"></div>
       </div>
     </section>
 
