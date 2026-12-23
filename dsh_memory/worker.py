@@ -736,9 +736,21 @@ class HttpHandler(BaseHTTPRequestHandler):
                 })
                 self._json(st)
                 return
+            if path == "/api/agent":
+                profile = s.get_agent_profile()
+                st = s.stats()
+                self._json({
+                    "profile": profile,
+                    "versions": s.agent_profile_versions(limit=10),
+                    "by_layer": st.get("by_layer", {}),
+                    "by_owner": st.get("by_owner", {}),
+                })
+                return
             if path == "/api/memories":
                 res = s.list_memories(
                     limit=int(q1("limit", "50")), offset=int(q1("offset", "0")),
+                    owner_type=q1("owner_type"), owner_id=q1("owner_id"),
+                    layer=q1("layer"),
                     scope=q1("scope"), kind=q1("kind"), block=q1("block"),
                     state=q1("state"),
                     query=q1("q"), include_archived=q1("archived", "1") != "0",
@@ -775,6 +787,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                 res = s.search(
                     query, top_k=int(q1("top_k", "8")), kinds=kinds, scope=q1("scope"),
                     block=q1("block"),
+                    owner_type=q1("owner_type"), owner_id=q1("owner_id"),
+                    layer=q1("layer"),
                     current_scope=q1("current_scope"), include_archived=q1("archived", "0") == "1",
                     mmr_lambda=0.0,
                 )
@@ -803,8 +817,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                 limit = int(q1("limit", "6000"))
                 now = now_ms()
                 rows = s.conn.execute(
-                    "SELECT id,kind,scope,scope_label,summary,importance,block,quality,confidence,"
-                    "state,pinned,created_at,"
+                    "SELECT id,kind,owner_type,owner_id,layer,scope,scope_label,summary,importance,"
+                    "block,quality,confidence,state,pinned,created_at,"
                     "use_count,archived,valid_until,half_life_days,due_at FROM memories WHERE deleted_at IS NULL "
                     "AND (valid_until IS NULL OR valid_until > ?) ORDER BY created_at DESC LIMIT ?",
                     (now, limit),
@@ -937,6 +951,10 @@ class HttpHandler(BaseHTTPRequestHandler):
                 if path == "/api/add":
                     row = self.svc.store.add_memory(
                         content=str(body.get("content") or ""), kind=body.get("kind") or "fact",
+                        owner_type=body.get("owner_type") or "user",
+                        owner_id=body.get("owner_id") or None,
+                        layer=body.get("layer") or None,
+                        visibility=body.get("visibility") or None,
                         scope=body.get("scope") or "global", scope_label=body.get("scope_label"),
                         summary=body.get("summary"), tags=body.get("tags") or [],
                         source={"role": "dashboard"},
@@ -949,12 +967,21 @@ class HttpHandler(BaseHTTPRequestHandler):
                     )
                     self._json({"id": row["id"], "duplicate": row.get("duplicate", False)})
                     return
+                if path == "/api/agent/profile":
+                    row = self.svc.store.update_agent_profile(
+                        name=body.get("name"),
+                        role=body.get("role"),
+                        persona=body.get("persona"),
+                        reason=str(body.get("reason") or "dashboard"),
+                    )
+                    self._json({"profile": row})
+                    return
                 if path.startswith("/api/memory/"):
                     mid = int(path.rsplit("/", 1)[1])
                     fields = {k: v for k, v in body.items() if k in (
                         "content", "kind", "scope", "scope_label", "summary", "importance",
                         "block", "quality", "confidence", "state", "due_at", "pinned",
-                        "archived", "half_life_days", "tags",
+                        "archived", "half_life_days", "tags", "layer", "visibility",
                     )}
                     row = self.svc.store.update_memory(mid, **fields)
                     if not row:

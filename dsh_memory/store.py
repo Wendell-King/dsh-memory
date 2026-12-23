@@ -20,6 +20,10 @@ MS_DAY = 86_400_000
 KINDS = ("core", "fact", "decision", "todo", "procedure", "episode", "doc")
 STATES = ("normal", "pending", "scar", "promise")
 BLOCKS = ("core", "working", "episodic", "reference")
+OWNER_TYPES = ("user", "agent")
+LAYERS = ("self", "user", "episodic", "procedural", "working", "relationship", "reference")
+VISIBILITIES = ("private", "user_visible", "shared")
+MAIN_AGENT = "main"
 BLOCK_ALIASES = {
     "long": "core",
     "static": "core",
@@ -80,6 +84,45 @@ def canonical_block(block: str | None, kind: str | None = None) -> str:
     b = (block or "").strip().lower()
     b = BLOCK_ALIASES.get(b, b)
     return b if b in BLOCKS else block_for_kind(kind)
+
+
+def canonical_owner(owner_type: str | None, owner_id: str | None = None) -> tuple[str, str]:
+    t = (owner_type or "user").strip().lower()
+    if t not in OWNER_TYPES:
+        t = "user"
+    i = (owner_id or ("user" if t == "user" else MAIN_AGENT)).strip()
+    return t, i or ("user" if t == "user" else MAIN_AGENT)
+
+
+def layer_for(owner_type: str, kind: str | None, block: str | None = None, layer: str | None = None) -> str:
+    if layer:
+        l = layer.strip().lower()
+        if l in LAYERS:
+            return l
+    k = canonical_kind(kind)
+    if owner_type == "agent":
+        if block == "core" or k == "core":
+            return "self"
+        if k == "episode":
+            return "episodic"
+        if k == "procedure":
+            return "procedural"
+        if k == "todo":
+            return "working"
+        return "working"
+    if k == "episode":
+        return "episodic"
+    if k == "procedure":
+        return "procedural"
+    if k == "todo":
+        return "working"
+    if k == "doc":
+        return "reference"
+    return "user"
+
+
+def canonical_layer(layer: str | None, owner_type: str, kind: str | None, block: str | None) -> str:
+    return layer_for(owner_type, kind, block, layer)
 
 
 REPLACEMENT_RE = re.compile(
@@ -163,6 +206,73 @@ class MemoryStore:
     def set_setting(self, key: str, value: str) -> None:
         db.meta_set(self.conn, key, str(value))
         self.conn.commit()
+
+    # ---------------------------------------------------------------- agent profile
+    def get_agent_profile(self, agent_id: str = MAIN_AGENT) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT * FROM agent_profiles WHERE agent_id=?", (agent_id,)
+        ).fetchone()
+        if row is None:
+            return {
+                "agent_id": agent_id,
+                "name": "主 Agent",
+                "role": "本地记忆管家",
+                "persona": "",
+                "version": 1,
+                "created_at": now_ms(),
+                "updated_at": now_ms(),
+            }
+        return dict(row)
+
+    def update_agent_profile(
+        self,
+        agent_id: str = MAIN_AGENT,
+        name: str | None = None,
+        role: str | None = None,
+        persona: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        old = self.get_agent_profile(agent_id)
+        new_name = (name if name is not None else old.get("name") or "主 Agent").strip()[:80] or "主 Agent"
+        new_role = (role if role is not None else old.get("role") or "").strip()[:160]
+        new_persona = textutil.clean_text(
+            persona if persona is not None else old.get("persona") or ""
+        )[:6000]
+        now = now_ms()
+        version = int(old.get("version") or 1) + 1
+        # Keep the previous snapshot before writing the new one.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_profile_versions"
+            "(agent_id, version, name, role, persona, reason, created_at) VALUES(?,?,?,?,?,?,?)",
+            (
+                agent_id, int(old.get("version") or 1), old.get("name") or "主 Agent",
+                old.get("role") or "", old.get("persona") or "", "snapshot", now,
+            ),
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_profile_versions"
+            "(agent_id, version, name, role, persona, reason, created_at) VALUES(?,?,?,?,?,?,?)",
+            (agent_id, version, new_name, new_role, new_persona, reason[:240], now),
+        )
+        self.conn.execute(
+            "UPDATE agent_profiles SET name=?, role=?, persona=?, version=?, updated_at=? "
+            "WHERE agent_id=?",
+            (new_name, new_role, new_persona, version, now, agent_id),
+        )
+        self.conn.execute(
+            "INSERT INTO activity(kind, detail_json, created_at) VALUES('agent_profile_updated', ?, ?)",
+            (json.dumps({"agent_id": agent_id, "version": version, "reason": reason[:240]}, ensure_ascii=False), now),
+        )
+        self.conn.commit()
+        return self.get_agent_profile(agent_id)
+
+    def agent_profile_versions(self, agent_id: str = MAIN_AGENT, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM agent_profile_versions WHERE agent_id=? "
+            "ORDER BY version DESC LIMIT ?",
+            (agent_id, int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---------------------------------------------------------------- embedder
     @property
@@ -278,7 +388,8 @@ class MemoryStore:
         return linked
 
     def _link_entity_neighbors(
-        self, memory_id: int, entity_ids: list[int], scope: str, now: int, limit: int = 5
+        self, memory_id: int, entity_ids: list[int], scope: str, now: int,
+        owner_type: str = "user", owner_id: str = "user", limit: int = 5
     ) -> None:
         generic = {
             "auto", "llm", "explicit", "preference", "identity", "assistant",
@@ -297,10 +408,10 @@ class MemoryStore:
             f"SELECT me.memory_id AS id, COUNT(*) AS n FROM memory_entities me "
             f"JOIN memories m ON m.id=me.memory_id "
             f"WHERE me.entity_id IN ({qmarks}) AND me.memory_id!=? "
-            f"AND m.deleted_at IS NULL AND m.scope=? "
+            f"AND m.deleted_at IS NULL AND m.scope=? AND m.owner_type=? AND m.owner_id=? "
             f"AND m.valid_from<=? AND (m.valid_until IS NULL OR m.valid_until>?) "
             f"GROUP BY me.memory_id ORDER BY n DESC, m.updated_at DESC LIMIT ?",
-            [*useful, memory_id, scope, now, now, limit],
+            [*useful, memory_id, scope, owner_type, owner_id, now, now, limit],
         ).fetchall()
         for row in rows:
             other = int(row["id"])
@@ -338,7 +449,10 @@ class MemoryStore:
         ).fetchone()
         return min(1.0, float(row["n"] or 0) / max(1.0, float(min(4, len(entity_ids)))))
 
-    def _neighbors(self, memory_id: int, vector: np.ndarray, scope: str, now: int, limit: int = 5) -> None:
+    def _neighbors(
+        self, memory_id: int, vector: np.ndarray, scope: str, now: int,
+        owner_type: str = "user", owner_id: str = "user", limit: int = 5
+    ) -> None:
         ids, mat = self._vectors()
         if ids.size == 0 or mat.size == 0:
             return
@@ -353,9 +467,13 @@ class MemoryStore:
             if sim < 0.80:
                 break
             other_row = self.conn.execute(
-                "SELECT scope FROM memories WHERE id=? AND deleted_at IS NULL", (other,)
+                "SELECT scope, owner_type, owner_id FROM memories WHERE id=? AND deleted_at IS NULL",
+                (other,),
             ).fetchone()
-            if other_row is None or other_row["scope"] != scope:
+            if (
+                other_row is None or other_row["scope"] != scope
+                or other_row["owner_type"] != owner_type or other_row["owner_id"] != owner_id
+            ):
                 continue
             rel = "related" if sim < 0.92 else "similar"
             self.conn.execute(
@@ -394,7 +512,8 @@ class MemoryStore:
         )
 
     def _maybe_supersede(
-        self, memory_id: int, content: str, kind: str, scope: str, vector: np.ndarray, now: int
+        self, memory_id: int, content: str, kind: str, scope: str, vector: np.ndarray, now: int,
+        owner_type: str = "user", owner_id: str = "user"
     ) -> list[int]:
         """Mark an older, highly similar fact as replaced when the new text
         contains an explicit replacement cue ("改成", "no longer", ...).
@@ -419,8 +538,8 @@ class MemoryStore:
                 continue
             row = self.conn.execute(
                 "SELECT id, kind, block, content, valid_until, superseded_by FROM memories "
-                "WHERE id=? AND deleted_at IS NULL AND scope=?",
-                (other, scope),
+                "WHERE id=? AND deleted_at IS NULL AND scope=? AND owner_type=? AND owner_id=?",
+                (other, scope, owner_type, owner_id),
             ).fetchone()
             if row is None or row["valid_until"] is not None or row["superseded_by"] is not None:
                 continue
@@ -456,7 +575,8 @@ class MemoryStore:
     def backfill_entities(self) -> int:
         """Re-extract graph entities for memories created before graph support."""
         rows = self.conn.execute(
-            "SELECT id, tags_json, content, scope FROM memories WHERE deleted_at IS NULL"
+            "SELECT id, tags_json, content, scope, owner_type, owner_id "
+            "FROM memories WHERE deleted_at IS NULL"
         ).fetchall()
         now = now_ms()
         count = 0
@@ -466,7 +586,8 @@ class MemoryStore:
             )
             if ids:
                 self._link_entity_neighbors(
-                    int(row["id"]), ids, row["scope"], now
+                    int(row["id"]), ids, row["scope"], now,
+                    row["owner_type"] or "user", row["owner_id"] or "user",
                 )
             count += 1
         self.conn.commit()
@@ -477,6 +598,10 @@ class MemoryStore:
         self,
         content: str,
         kind: str = "fact",
+        owner_type: str = "user",
+        owner_id: str | None = None,
+        layer: str | None = None,
+        visibility: str | None = None,
         scope: str = "global",
         scope_label: str | None = None,
         summary: str | None = None,
@@ -509,7 +634,15 @@ class MemoryStore:
         now = now_ms()
         source = source or {}
         source_role = str(source.get("role") or "")
+        owner_type, owner_id = canonical_owner(owner_type, owner_id)
+        block_explicit = block is not None
         block = canonical_block(block, kind)
+        layer = canonical_layer(layer, owner_type, kind, block)
+        if owner_type == "agent" and layer == "self" and not block_explicit:
+            block = "core"
+        if visibility is None:
+            visibility = "private" if owner_type == "agent" else "user_visible"
+        visibility = visibility if visibility in VISIBILITIES else ("private" if owner_type == "agent" else "user_visible")
         if quality is None:
             quality = quality_default(kind, source_role)
         quality = max(0.0, min(1.0, float(quality)))
@@ -518,12 +651,16 @@ class MemoryStore:
         for t in textutil.hashtags(content):
             if t not in tags:
                 tags.append(t)
-        chash = textutil.content_hash(scope, content)
+        owner_key = f"{owner_type}:{owner_id}:{scope}"
+        chash = textutil.content_hash(owner_key, content)
         if dedupe:
+            legacy_hash = textutil.content_hash(scope, content) if owner_type == "user" and owner_id == "user" else None
+            hash_clause = "content_hash=? OR content_hash=?" if legacy_hash else "content_hash=?"
+            hash_args = [chash, legacy_hash] if legacy_hash else [chash]
             row = self.conn.execute(
-                "SELECT * FROM memories WHERE content_hash=? AND deleted_at IS NULL "
-                "ORDER BY id LIMIT 1",
-                (chash,),
+                f"SELECT * FROM memories WHERE ({hash_clause}) AND deleted_at IS NULL "
+                "AND owner_type=? AND owner_id=? ORDER BY id LIMIT 1",
+                [*hash_args, owner_type, owner_id],
             ).fetchone()
             if row:
                 out = row_to_dict(row)
@@ -540,7 +677,10 @@ class MemoryStore:
                         "SELECT * FROM memories WHERE id=? AND deleted_at IS NULL",
                         (int(ids[best]),),
                     ).fetchone()
-                    if row and row["scope"] == scope:
+                    if (
+                        row and row["scope"] == scope
+                        and row["owner_type"] == owner_type and row["owner_id"] == owner_id
+                    ):
                         out = row_to_dict(row)
                         out["duplicate"] = True
                         return out
@@ -551,17 +691,18 @@ class MemoryStore:
         cur = self.conn.execute(
             """
             INSERT INTO memories(
-                kind, scope, scope_label, content, summary, tags_json, source_json,
-                importance, block, quality, confidence, state, due_at, pinned,
-                valid_from, created_at, updated_at, content_hash, embedding,
-                embed_model, embed_dim, token_count,
+                kind, owner_type, owner_id, layer, visibility, scope, scope_label,
+                content, summary, tags_json, source_json, importance, block, quality,
+                confidence, state, due_at, pinned, valid_from, created_at, updated_at,
+                content_hash, embedding, embed_model, embed_dim, token_count,
                 half_life_days, extra_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                kind, scope, scope_label, content, summary, json.dumps(tags, ensure_ascii=False),
-                json.dumps(source, ensure_ascii=False), float(max(0.0, min(1.0, importance))),
-                block, quality, confidence, state, due_at, 1 if pinned else 0, now, now, now, chash,
+                kind, owner_type, owner_id, layer, visibility, scope, scope_label, content,
+                summary, json.dumps(tags, ensure_ascii=False), json.dumps(source, ensure_ascii=False),
+                float(max(0.0, min(1.0, importance))), block, quality, confidence, state,
+                due_at, 1 if pinned else 0, now, now, now, chash,
                 vec_to_blob(vec) if vec is not None else None, emb_model, emb_dim,
                 textutil.estimate_tokens(content), float(half_life_days),
                 json.dumps(extra, ensure_ascii=False),
@@ -571,11 +712,11 @@ class MemoryStore:
         self._insert_fts(mid, content, summary, tags)
         entity_ids = self._link_entities(mid, tags, content, now)
         if vec is not None:
-            self._neighbors(mid, vec, scope, now)
+            self._neighbors(mid, vec, scope, now, owner_type, owner_id)
             if supersede:
-                self._maybe_supersede(mid, content, kind, scope, vec, now)
+                self._maybe_supersede(mid, content, kind, scope, vec, now, owner_type, owner_id)
         if entity_ids:
-            self._link_entity_neighbors(mid, entity_ids, scope, now)
+            self._link_entity_neighbors(mid, entity_ids, scope, now, owner_type, owner_id)
         self.conn.execute(
             "INSERT INTO activity(kind, detail_json, created_at) VALUES('memory_added', ?, ?)",
             (json.dumps({"id": mid, "kind": kind, "scope": scope}, ensure_ascii=False), now),
@@ -610,7 +751,7 @@ class MemoryStore:
     def update_memory(self, memory_id: int, **fields) -> dict[str, Any] | None:
         allowed = {
             "content", "summary", "kind", "scope", "scope_label", "importance",
-            "block", "quality", "confidence", "state", "due_at", "pinned",
+            "block", "layer", "visibility", "quality", "confidence", "state", "due_at", "pinned",
             "archived", "half_life_days", "tags", "extra",
         }
         sets, args = [], []
@@ -621,11 +762,20 @@ class MemoryStore:
             content = textutil.clean_text(content)
             fields["content"] = content
             sets.append("content_hash=?")
-            args.append(textutil.content_hash(fields.get("scope") or self._get_scope(memory_id), content))
+            owner_type, owner_id = self._get_owner(memory_id)
+            owner_scope = fields.get("scope") or self._get_scope(memory_id)
+            args.append(textutil.content_hash(f"{owner_type}:{owner_id}:{owner_scope}", content))
         if "kind" in fields:
             fields["kind"] = canonical_kind(fields["kind"])
         if "block" in fields:
             fields["block"] = canonical_block(fields["block"], fields.get("kind"))
+        if "layer" in fields:
+            owner_type, _owner_id = self._get_owner(memory_id)
+            fields["layer"] = canonical_layer(
+                fields["layer"], owner_type, fields.get("kind"), fields.get("block")
+            )
+        if "visibility" in fields and fields["visibility"] not in VISIBILITIES:
+            fields.pop("visibility", None)
         for numeric, lo, hi in (("quality", 0.0, 1.0), ("confidence", 0.0, 1.0)):
             if numeric in fields:
                 try:
@@ -680,6 +830,14 @@ class MemoryStore:
         row = self.conn.execute("SELECT scope FROM memories WHERE id=?", (memory_id,)).fetchone()
         return row["scope"] if row else "global"
 
+    def _get_owner(self, memory_id: int) -> tuple[str, str]:
+        row = self.conn.execute(
+            "SELECT owner_type, owner_id FROM memories WHERE id=?", (memory_id,)
+        ).fetchone()
+        if row is None:
+            return "user", "user"
+        return canonical_owner(row["owner_type"], row["owner_id"])
+
     def touch(self, ids: Iterable[int]) -> None:
         ids = [int(i) for i in ids]
         if not ids:
@@ -717,6 +875,9 @@ class MemoryStore:
         self,
         limit: int = 50,
         offset: int = 0,
+        owner_type: str | None = None,
+        owner_id: str | None = None,
+        layer: str | None = None,
         scope: str | None = None,
         kind: str | None = None,
         block: str | None = None,
@@ -731,6 +892,15 @@ class MemoryStore:
             where.append("deleted_at IS NULL")
         if not include_archived:
             where.append("archived=0")
+        if owner_type:
+            where.append("owner_type=?")
+            args.append(canonical_owner(owner_type, owner_id)[0])
+        if owner_id:
+            where.append("owner_id=?")
+            args.append(owner_id)
+        if layer:
+            where.append("layer=?")
+            args.append(layer)
         if scope:
             where.append("scope=?")
             args.append(scope)
@@ -785,6 +955,9 @@ class MemoryStore:
         scope: str | None = None,
         kinds: list[str] | None = None,
         block: str | None = None,
+        owner_type: str | None = None,
+        owner_id: str | None = None,
+        layer: str | None = None,
         current_scope: str | None = None,
         include_archived: bool = False,
         include_other_scopes: bool = True,
@@ -838,6 +1011,12 @@ class MemoryStore:
             if kind_set and d["kind"] not in kind_set:
                 continue
             if block_filter and d.get("block") != block_filter:
+                continue
+            if owner_type and d.get("owner_type") != owner_type:
+                continue
+            if owner_id and d.get("owner_id") != owner_id:
+                continue
+            if layer and d.get("layer") != layer:
                 continue
             dr = dense_rank.get(d["id"])
             lr = lex_rank.get(d["id"])
@@ -938,6 +1117,12 @@ class MemoryStore:
                         continue
                     if block_filter and d.get("block") != block_filter:
                         continue
+                    if owner_type and d.get("owner_type") != owner_type:
+                        continue
+                    if owner_id and d.get("owner_id") != owner_id:
+                        continue
+                    if layer and d.get("layer") != layer:
+                        continue
                     score = seed["score"] * 0.38
                     if floor > 0 and score < floor:
                         continue
@@ -1008,6 +1193,8 @@ class MemoryStore:
         top_k: int | None = None,
         current_scope: str | None = None,
         exclude_ids: set[int] | None = None,
+        agent_id: str = MAIN_AGENT,
+        include_agent: bool = True,
     ) -> dict[str, Any]:
         budget = int(budget_tokens or self.setting_int("inject_budget_tokens", 450))
         budget = max(32, min(budget, self.setting_int("inject_max_tokens", 600)))
@@ -1016,16 +1203,50 @@ class MemoryStore:
         min_sim = self.setting_float("inject_min_sim", 0.5)
         results = self.search(query, top_k=max(top_k * 2, 8), current_scope=current_scope)
         exclude_ids = exclude_ids or set()
+        now = now_ms()
         lines: list[str] = []
+        self_lines: list[str] = []
         used: list[dict[str, Any]] = []
         tokens_used = 0
-        core_budget = min(budget, max(48, int(budget * 0.45)))
+        profile = self.get_agent_profile(agent_id) if include_agent else None
+        if include_agent and profile is not None:
+            self_budget = min(budget, max(40, int(budget * 0.30)))
+            identity = f"你是{profile.get('name') or '主 Agent'}"
+            if profile.get("role"):
+                identity += f"（{profile['role']}）"
+            identity += "。"
+            persona = textutil.truncate(profile.get("persona") or "", 500)
+            self_lines.append(identity + (("\n" + persona) if persona else ""))
+            self_tokens = textutil.estimate_tokens(self_lines[0])
+            self_rows = self.conn.execute(
+                "SELECT * FROM memories WHERE deleted_at IS NULL AND archived=0 AND "
+                "(valid_until IS NULL OR valid_until > ?) AND owner_type='agent' "
+                "AND owner_id=? AND layer='self' AND (pinned=1 OR block='core') "
+                "ORDER BY pinned DESC, importance DESC LIMIT 4",
+                (now, agent_id),
+            ).fetchall()
+            for row in self_rows:
+                r = row_to_dict(row)
+                if r["id"] in exclude_ids:
+                    continue
+                line = f"- [self] {textutil.truncate(r.get('summary') or r.get('content') or '', 110)}"
+                t = textutil.estimate_tokens(line)
+                if self_tokens + t > self_budget:
+                    continue
+                self_lines.append(line)
+                self_tokens += t
+                used.append(r)
+            tokens_used += self_tokens
+        core_budget = min(
+            max(0, budget - tokens_used),
+            max(48, int(budget * (0.25 if include_agent else 0.45))),
+        )
         # Stable core block: pinned/core memories in global + current project.
         # These are the smallest, most stable part of the injected index.
-        now = now_ms()
         core_rows = self.conn.execute(
             "SELECT * FROM memories WHERE deleted_at IS NULL AND archived=0 AND "
             "(valid_until IS NULL OR valid_until > ?) AND (pinned=1 OR block='core') AND "
+            "owner_type='user' AND owner_id='user' AND "
             "(scope='global' OR scope=?) ORDER BY pinned DESC, importance DESC LIMIT 6",
             (now, current_scope or ""),
         ).fetchall()
@@ -1034,13 +1255,14 @@ class MemoryStore:
         for r in core_items[:3]:
             if r["id"] in exclude_ids:
                 continue
-            line = f"- [core·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
+            line = f"- [user·core·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
             t = textutil.estimate_tokens(line)
-            if tokens_used + t > core_budget:
+            if t > core_budget:
                 continue
             lines.append(line)
             used.append(r)
             tokens_used += t
+            core_budget -= t
         for r in results:
             if r["id"] in exclude_ids:
                 continue
@@ -1050,7 +1272,12 @@ class MemoryStore:
                 continue
             if r["dense_sim"] < min_sim and r["lex_rank"] is None and not r.get("via_graph"):
                 continue
-            line = f"- [{r['kind']}·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
+            owner_label = r.get("owner_type") or "user"
+            layer_label = r.get("layer") or "user"
+            line = (
+                f"- [{owner_label}·{layer_label}·{r.get('scope_label') or r['scope']}] "
+                + textutil.truncate(r["summary"] or r["content"], 110)
+            )
             t = textutil.estimate_tokens(line)
             if tokens_used + t > budget:
                 continue
@@ -1059,15 +1286,23 @@ class MemoryStore:
             tokens_used += t
             if len(used) >= top_k:
                 break
-        text = ""
+        parts: list[str] = []
+        if self_lines:
+            parts.append("<agent-self>\n" + "\n".join(self_lines) + "\n</agent-self>")
         if lines:
-            text = (
+            parts.append(
                 "<memory-index>\n"
                 "以下是本地长期记忆的索引（按相关性检索，可能过时；需要细节时调用 memory_search/memory_get 工具）：\n"
                 + "\n".join(lines)
                 + "\n</memory-index>"
             )
-        return {"text": text, "memories": used, "tokens": tokens_used, "budget": budget}
+        return {
+            "text": "\n".join(parts),
+            "memories": used,
+            "tokens": tokens_used,
+            "budget": budget,
+            "agent_profile": profile,
+        }
 
     # ---------------------------------------------------------------- stats
     def stats(self) -> dict[str, Any]:
@@ -1089,6 +1324,15 @@ class MemoryStore:
         )}
         by_block = {r["block"]: r["n"] for r in c.execute(
             "SELECT block, COUNT(*) AS n FROM memories WHERE deleted_at IS NULL GROUP BY block"
+        )}
+        by_owner = {
+            f"{r['owner_type']}:{r['owner_id']}": r["n"] for r in c.execute(
+                "SELECT owner_type, owner_id, COUNT(*) AS n FROM memories "
+                "WHERE deleted_at IS NULL GROUP BY owner_type, owner_id"
+            )
+        }
+        by_layer = {r["layer"]: r["n"] for r in c.execute(
+            "SELECT layer, COUNT(*) AS n FROM memories WHERE deleted_at IS NULL GROUP BY layer"
         )}
         superseded = c.execute(
             "SELECT COUNT(*) AS n FROM memories WHERE deleted_at IS NULL AND superseded_by IS NOT NULL"
@@ -1133,6 +1377,8 @@ class MemoryStore:
             "by_scope": by_scope,
             "by_state": by_state,
             "by_block": by_block,
+            "by_owner": by_owner,
+            "by_layer": by_layer,
             "superseded": superseded,
             "quality_avg": round(float(quality_avg or 0), 3),
             "entities": entity_count,

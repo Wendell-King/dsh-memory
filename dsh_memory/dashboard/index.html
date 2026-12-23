@@ -13,6 +13,7 @@
     <div class="brand"><span class="brand-star">✦</span> DSH MEMORY <span class="brand-sub">记忆库</span></div>
     <nav class="nav" id="nav">
       <button data-view="galaxy" class="active">银河</button>
+      <button data-view="agent">Agent</button>
       <button data-view="memories">记忆</button>
       <button data-view="sessions">会话</button>
       <button data-view="search">检索</button>
@@ -85,6 +86,11 @@
         <div><div class="eyebrow">MEMORIES</div><h2>记忆浏览</h2></div>
         <div class="row gap wrap">
           <input id="memSearch" class="input" placeholder="关键词过滤…">
+          <select id="memOwner" class="input">
+            <option value="">全部主体</option>
+            <option value="user">用户</option>
+            <option value="agent">主 Agent</option>
+          </select>
           <select id="memKind" class="input"><option value="">全部类别</option></select>
           <select id="memBlock" class="input"><option value="">全部记忆块</option></select>
           <select id="memState" class="input">
@@ -147,6 +153,44 @@
       </div>
     </section>
 
+    <section class="view" id="view-agent">
+      <div class="page-head">
+        <div><div class="eyebrow">AGENT SELF MEMORY</div><h2>主 Agent 的自我记忆</h2></div>
+        <div class="row gap wrap">
+          <div class="hint">只有一个主 Agent；人格、情景、程序、工作和关系分层保存</div>
+          <button class="btn primary small" id="addAgentMemory">+ Agent 记忆</button>
+        </div>
+      </div>
+      <div class="split-2">
+        <div class="panel">
+          <div class="panel-title">人格档案</div>
+          <label class="field">名字<input id="agentName" class="input"></label>
+          <label class="field">角色<input id="agentRole" class="input"></label>
+          <label class="field">人格 / 边界 / 风格<textarea id="agentPersona" class="input" style="width:100%;min-height:220px"></textarea></label>
+          <div class="row gap wrap">
+            <button class="btn primary small" id="saveAgent">保存人格</button>
+            <span class="hint" id="agentVersion"></span>
+          </div>
+          <div class="hint" id="agentHistory" style="margin-top:8px"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-title">记忆层</div>
+          <div id="agentLayers" class="state-dist"></div>
+          <div class="row gap wrap mt">
+            <select id="agentLayer" class="input">
+              <option value="self">自我层 · self</option>
+              <option value="episodic">情景层 · episodic</option>
+              <option value="procedural">程序层 · procedural</option>
+              <option value="working">工作层 · working</option>
+              <option value="relationship">关系层 · relationship</option>
+            </select>
+            <button class="btn small" id="agentRefresh">刷新</button>
+          </div>
+          <div id="agentMemList" class="list"></div>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="view-settings">
       <div class="page-head">
         <div><div class="eyebrow">SETTINGS</div><h2>设置与维护</h2></div>
@@ -157,6 +201,7 @@
 
   <nav class="bottom-nav" id="bottomNav">
     <button data-view="galaxy" class="active">银河</button>
+    <button data-view="agent">Agent</button>
     <button data-view="memories">记忆</button>
     <button data-view="sessions">会话</button>
     <button data-view="search">检索</button>

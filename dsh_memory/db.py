@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -16,6 +17,10 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
+    owner_type TEXT NOT NULL DEFAULT 'user',
+    owner_id TEXT NOT NULL DEFAULT 'user',
+    layer TEXT NOT NULL DEFAULT 'user',
+    visibility TEXT NOT NULL DEFAULT 'user_visible',
     scope TEXT NOT NULL DEFAULT 'global',
     scope_label TEXT,
     content TEXT NOT NULL,
@@ -77,6 +82,27 @@ CREATE TABLE IF NOT EXISTS memory_entities (
     memory_id INTEGER NOT NULL,
     entity_id INTEGER NOT NULL,
     PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_profiles (
+    agent_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    persona TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_profile_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    persona TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE(agent_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -162,11 +188,19 @@ def init_db(conn: sqlite3.Connection) -> None:
         ("block", "TEXT NOT NULL DEFAULT 'working'"),
         ("quality", "REAL NOT NULL DEFAULT 0.6"),
         ("confidence", "REAL NOT NULL DEFAULT 0.7"),
+        ("owner_type", "TEXT NOT NULL DEFAULT 'user'"),
+        ("owner_id", "TEXT NOT NULL DEFAULT 'user'"),
+        ("layer", "TEXT NOT NULL DEFAULT 'user'"),
+        ("visibility", "TEXT NOT NULL DEFAULT 'user_visible'"),
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {ddl}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_mem_block ON memories(block, archived, deleted_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mem_owner "
+        "ON memories(owner_type, owner_id, layer, deleted_at)"
     )
     row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if row is None:
@@ -196,11 +230,28 @@ def init_db(conn: sqlite3.Connection) -> None:
                 "UPDATE memories SET confidence = CASE "
                 "WHEN kind='core' THEN 0.8 ELSE 0.7 END"
             )
+        if old < 3:
+            conn.execute(
+                "UPDATE memories SET owner_type='user', owner_id='user', "
+                "visibility='user_visible', layer = CASE "
+                "WHEN kind='episode' THEN 'episodic' "
+                "WHEN kind='procedure' THEN 'procedural' "
+                "WHEN kind='todo' THEN 'working' "
+                "WHEN kind='doc' THEN 'reference' "
+                "ELSE 'user' END"
+            )
+        if old < SCHEMA_VERSION:
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(SCHEMA_VERSION),),
             )
+    now = int(time.time() * 1000)
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_profiles(agent_id, name, role, persona, version, created_at, updated_at) "
+        "VALUES('main', '主 Agent', '本地记忆管家', '', 1, ?, ?)",
+        (now, now),
+    )
     conn.commit()
 
 

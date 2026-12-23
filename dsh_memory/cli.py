@@ -189,8 +189,12 @@ def cmd_import(args) -> None:
             continue
         s.add_memory(
             content=r["content"], kind=r.get("kind", "fact"), scope=r.get("scope", "global"),
+            owner_type=r.get("owner_type", "user"), owner_id=r.get("owner_id"),
+            layer=r.get("layer"), visibility=r.get("visibility"),
             scope_label=r.get("scope_label"), summary=r.get("summary"), tags=r.get("tags"),
             source=r.get("source"), importance=r.get("importance", 0.6),
+            block=r.get("block"), quality=r.get("quality"),
+            confidence=float(r.get("confidence", 0.7)),
             state=r.get("state", "normal"), due_at=r.get("due_at"),
             pinned=bool(r.get("pinned")), half_life_days=r.get("half_life_days", 30),
         )

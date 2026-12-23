@@ -125,6 +125,25 @@ class CoreTests(unittest.TestCase):
         ).fetchall()
         self.assertTrue(rows)
 
+    def test_agent_profile_and_self_memory(self):
+        profile = self.store.update_agent_profile(
+            name="贾维斯", role="本地管家", persona="沉稳、直接，先确认事实再行动。"
+        )
+        self.assertEqual(profile["version"], 2)
+        self.assertEqual(profile["name"], "贾维斯")
+        self.store.add_memory("我负责长期维护用户的本地记忆。", kind="core", owner_type="agent", layer="self", block="core", pinned=True)
+        self.store.add_memory("用户偏好简洁回答。", kind="core", owner_type="user", layer="user")
+        ctx = self.store.build_context("我负责什么", budget_tokens=220, top_k=5)
+        self.assertIn("<agent-self>", ctx["text"])
+        self.assertIn("贾维斯", ctx["text"])
+        self.assertIn("我负责长期维护用户的本地记忆", ctx["text"])
+        self.assertEqual(self.store.get_agent_profile()["version"], 2)
+        self.assertTrue(self.store.agent_profile_versions())
+        # The same text in two subjects is not deduplicated across owners.
+        a = self.store.add_memory("同一条内容", kind="fact", owner_type="user", scope="global")
+        b = self.store.add_memory("同一条内容", kind="fact", owner_type="agent", scope="global")
+        self.assertNotEqual(a["id"], b["id"])
+
     def test_chunking_keeps_heading(self):
         text = "# 标题\n\n段落一\n\n## 子节\n\n" + ("内容" * 500)
         chunks = chunk_text(text, max_chars=300)

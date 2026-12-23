@@ -7,6 +7,11 @@
   const KINDS = G.KINDS, KIND_KEYS = G.KIND_KEYS;
   const BLOCK_LABEL = { core: "核心块", working: "工作块", episodic: "情节块", reference: "参考块" };
   const BLOCK_KEYS = Object.keys(BLOCK_LABEL);
+  const LAYER_LABEL = {
+    self: "自我层", user: "用户层", episodic: "情景层", procedural: "程序层",
+    working: "工作层", relationship: "关系层", reference: "参考层",
+  };
+  const LAYER_KEYS = ["self", "user", "episodic", "procedural", "working", "relationship", "reference"];
 
   const state = {
     view: "galaxy",
@@ -20,6 +25,7 @@
     currentSession: null,
     refreshTimer: null,
     settings: null,
+    agent: null,
     labKind: "",
   };
 
@@ -102,6 +108,7 @@
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     $$("#nav button, #bottomNav button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     if (name === "galaxy") { ensureGalaxy(); loadGraph(); }
+    else if (name === "agent") loadAgent();
     else if (name === "memories") loadMem(0);
     else if (name === "sessions") loadSessions();
     else if (name === "search") initLab();
@@ -268,12 +275,14 @@
     populateKindSelect($("#memKind"), true);
     populateBlockSelect($("#memBlock"), true);
     const q = encodeURIComponent($("#memSearch").value.trim());
+    const owner = $("#memOwner").value;
     const kind = $("#memKind").value;
     const block = $("#memBlock").value;
     const st = $("#memState").value;
     const arch = $("#memArchived").checked ? "1" : "0";
     const data = await api(`/api/memories?limit=${state.memLimit}&offset=${page * state.memLimit}` +
-      `&q=${q}&kind=${encodeURIComponent(kind)}&block=${encodeURIComponent(block)}` +
+      `&q=${q}&owner_type=${encodeURIComponent(owner)}` +
+      `&kind=${encodeURIComponent(kind)}&block=${encodeURIComponent(block)}` +
       `&state=${encodeURIComponent(st)}&archived=${arch}`);
     state.memTotal = data.total;
     renderMemList(data.items);
@@ -446,6 +455,51 @@
       act.activity.map((a) => `<tr><td>${fmtTime(a.created_at)}</td><td>${esc(a.kind)}</td><td>${esc(JSON.stringify(a.detail).slice(0, 240))}</td></tr>`).join("") + `</table>` : `<div class="empty">暂无活动</div>`;
   }
 
+  // ------------------------------------------------------------ agent self
+  async function loadAgent() {
+    const data = await api("/api/agent");
+    state.agent = data;
+    const p = data.profile || {};
+    $("#agentName").value = p.name || "";
+    $("#agentRole").value = p.role || "";
+    $("#agentPersona").value = p.persona || "";
+    $("#agentVersion").textContent = `版本 v${p.version || 1} · 更新 ${fmtTime(p.updated_at)}`;
+    const versions = (data.versions || []).slice(0, 5);
+    $("#agentHistory").textContent = versions.length
+      ? "历史版本：" + versions.map((v) => `v${v.version} ${fmtTime(v.created_at)}`).join(" · ")
+      : "历史版本：暂无（首次保存后开始记录）";
+    const layers = data.by_layer || {};
+    $("#agentLayers").innerHTML = LAYER_KEYS.map((k) =>
+      `<div><span>${LAYER_LABEL[k]}</span><b>${layers[k] || 0}</b></div>`
+    ).join("");
+    await loadAgentMem();
+  }
+  async function loadAgentMem() {
+    const layer = $("#agentLayer").value;
+    const data = await api(`/api/memories?limit=50&owner_type=agent&owner_id=main&layer=${encodeURIComponent(layer)}`);
+    const box = $("#agentMemList");
+    const items = data.items || [];
+    if (!items.length) { box.innerHTML = `<div class="empty">这一层还没有记忆</div>`; return; }
+    box.innerHTML = items.map((m) => {
+      const info = G.kindInfo(m.kind);
+      return `<div class="mem-card" data-agent-open="${m.id}">
+        ${kindDot(m.kind)}
+        <div class="mem-main">
+          <div class="mem-content">${esc(m.summary || m.content)}</div>
+          <div class="mem-meta">
+            <span>#${m.id}</span><span style="color:${info.color}">${info.label}</span>
+            <span>${esc(LAYER_LABEL[m.layer] || m.layer || "")}</span>
+            <span>质量 ${Number(m.quality || 0).toFixed(2)}</span>
+            <span>${m.pinned ? "📌" : ""}</span>
+            <span>${fmtTime(m.created_at)}</span>
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+    $$("[data-agent-open]", box).forEach((el) =>
+      el.addEventListener("click", () => openDetail(Number(el.dataset.agentOpen))));
+  }
+
   // ------------------------------------------------------------ settings
   async function loadSettings() {
     const data = await api("/api/settings");
@@ -604,11 +658,14 @@
   }
 
   // ------------------------------------------------------------ add memory
-  function openAdd() {
+  function openAdd(defaults) {
+    defaults = defaults || {};
     $("#drawerPanel").innerHTML = `
       <div class="drawer-head"><div><div class="eyebrow">NEW MEMORY</div><h3>新增记忆</h3></div>
         <button class="icon-btn" id="drawerClose">✕</button></div>
       <label class="field">内容<textarea id="newContent" class="input" style="width:100%;min-height:150px" placeholder="例如：用户偏好简洁直接的回复"></textarea></label>
+      <input id="newOwner" type="hidden" value="${esc(defaults.ownerType || "user")}">
+      <input id="newLayer" type="hidden" value="${esc(defaults.layer || "")}">
       <div class="row gap wrap">
         <select id="newKind" class="input">${kindOptions(false)}</select>
         <select id="newBlock" class="input"><option value="">按类别推断</option>${blockOptions(false)}</select>
@@ -632,6 +689,9 @@
         await postJSON("/api/add", {
           content, kind: $("#newKind").value, scope: $("#newScope").value.trim() || "global",
           block: $("#newBlock").value || null,
+          owner_type: $("#newOwner").value,
+          owner_id: $("#newOwner").value === "agent" ? "main" : undefined,
+          layer: $("#newLayer").value || null,
           tags: $("#newTags").value.split(",").map((x) => x.trim()).filter(Boolean),
           importance: Number($("#newImp").value) || 0.7,
         });
@@ -646,6 +706,7 @@
   function refreshCurrent() {
     loadStats();
     if (state.view === "galaxy") loadGraph();
+    else if (state.view === "agent") loadAgent();
     else if (state.view === "memories") loadMem(state.memPage);
     else if (state.view === "sessions") {
       loadSessions();
@@ -666,9 +727,25 @@
     $("#drawerBackdrop").addEventListener("click", closeDrawer);
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
     $("#addMemoryBtn").addEventListener("click", openAdd);
-    ["memSearch", "memKind", "memBlock", "memState", "memArchived"].forEach((id) =>
+    $("#addAgentMemory").addEventListener("click", () =>
+      openAdd({ ownerType: "agent", layer: $("#agentLayer").value || "self" }));
+    ["memSearch", "memOwner", "memKind", "memBlock", "memState", "memArchived"].forEach((id) =>
       $("#" + id).addEventListener("input", () => loadMem(0)));
     $("#auditRefresh").addEventListener("click", loadAudit);
+    $("#agentRefresh").addEventListener("click", loadAgent);
+    $("#agentLayer").addEventListener("change", loadAgentMem);
+    $("#saveAgent").addEventListener("click", async () => {
+      try {
+        await postJSON("/api/agent/profile", {
+          name: $("#agentName").value,
+          role: $("#agentRole").value,
+          persona: $("#agentPersona").value,
+          reason: "dashboard",
+        });
+        toast("人格档案已保存");
+        loadAgent();
+      } catch (e) { toast("保存人格失败：" + e.message); }
+    });
     populateKindSelect($("#memKind"), true);
     populateKindSelect($("#labKind"), true);
     try {
