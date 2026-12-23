@@ -188,9 +188,16 @@ class Service:
         added = extract.extract_from_turn(
             self.store, session_id, turn, user_text, assistant_text, cwd=cwd
         )
+        agent_added = extract.extract_agent_from_turn(
+            self.store, session_id, turn, user_text, assistant_text, cwd=cwd
+        )
         self.store.log_activity(
             "turn_extracted",
-            {"session_id": session_id, "turn": turn, "added": len(added), "ids": [a["id"] for a in added]},
+            {
+                "session_id": session_id, "turn": turn, "added": len(added),
+                "ids": [a["id"] for a in added],
+                "agent_added": len(agent_added), "agent_ids": [a["id"] for a in agent_added],
+            },
         )
         if turn > 0 and turn % 24 == 0 and self._llm_available():
             self.enqueue(
@@ -295,6 +302,40 @@ class Service:
                         added.append(row)
                 except Exception as exc:
                     self.store.log_activity("llm_item_failed", {"session_id": session_id, "error": str(exc)[:200]})
+            agent_added = []
+            for cand in result.get("agent_memories", []):
+                try:
+                    row = self.store.add_memory(
+                        content=cand["content"], kind=cand.get("kind", "fact"),
+                        owner_type="agent", owner_id="main", layer=cand.get("layer"),
+                        scope=cand.get("scope", "global"), scope_label=cand.get("scope_label"),
+                        summary=cand.get("summary"), tags=cand.get("tags"),
+                        source={"session_id": session_id, "role": "llm-agent-distill"},
+                        importance=cand.get("importance", 0.6), quality=cand.get("quality"),
+                        confidence=cand.get("confidence", 0.7), state=cand.get("state", "normal"),
+                        pinned=bool(cand.get("pinned", False)),
+                        dedupe=True, dedupe_sim=0.90,
+                    )
+                    if not row.get("duplicate"):
+                        agent_added.append(row)
+                except Exception as exc:
+                    self.store.log_activity(
+                        "llm_agent_item_failed",
+                        {"session_id": session_id, "error": str(exc)[:200]},
+                    )
+            persona = str(result.get("agent_persona") or "").strip()
+            if persona:
+                try:
+                    profile = self.store.get_agent_profile()
+                    if profile.get("persona_source") != "manual":
+                        self.store.update_agent_profile(
+                            persona=persona, source="auto", reason="llm reflection"
+                        )
+                except Exception as exc:
+                    self.store.log_activity(
+                        "llm_persona_failed",
+                        {"session_id": session_id, "error": str(exc)[:200]},
+                    )
             summary = result.get("summary") or ""
             if summary:
                 srow = self.store.conn.execute(
@@ -320,7 +361,11 @@ class Service:
             self.store.conn.commit()
         self.store.log_activity(
             "llm_distilled",
-            {"session_id": session_id, "turns": len(turns), "added": len(added), "ids": [a["id"] for a in added]},
+            {
+                "session_id": session_id, "turns": len(turns),
+                "added": len(added), "ids": [a["id"] for a in added],
+                "agent_added": len(agent_added), "agent_ids": [a["id"] for a in agent_added],
+            },
         )
         try:
             llm.maybe_unload(300)
@@ -973,6 +1018,7 @@ class HttpHandler(BaseHTTPRequestHandler):
                         role=body.get("role"),
                         persona=body.get("persona"),
                         reason=str(body.get("reason") or "dashboard"),
+                        source="manual",
                     )
                     self._json({"profile": row})
                     return

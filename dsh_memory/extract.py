@@ -49,6 +49,25 @@ ASSISTANT_META_RE = re.compile(
     r"(我会|我可以|接下来|让我|正在|已经|需要先|现在|建议你|你可以|你可以先|"
     r"最省事|不妨|试试|如果|比如|例如|建议|可以先|可以再)"
 )
+AGENT_IDENTITY_RE = re.compile(
+    r"(你(?:叫|的名字是|的角色是|的性格|的风格|的语气|的职责|的边界)|"
+    r"你的(?:名字|角色|性格|风格|职责|边界)|"
+    r"以后你(?:要|请|负责|不要|记得)|"
+    r"从现在起你(?:要|请|负责|不要)|"
+    r"你以后(?:要|请|负责|不要))"
+)
+AGENT_RELATION_RE = re.compile(
+    r"(我们(?:约定|说好|以后)|你(?:答应|承诺|负责)|以后你|你和我)"
+)
+AGENT_ACTION_RE = re.compile(
+    r"(我(?:已经|刚刚|刚)?(?:完成|修复|部署|创建|写入|更新|验证|发现|决定|"
+    r"学到|总结|处理|跑完|改好)|本助手(?:完成|修复|部署|创建|更新|验证))"
+)
+AGENT_LESSON_RE = re.compile(
+    r"(教训是|以后遇到|下次遇到|流程是|步骤是|注意不要|我学到了|下次我会|以后我会)"
+)
+AGENT_PROMISE_RE = re.compile(r"(我(?:答应|承诺|保证)|下次我会|以后我会)")
+AGENT_META_RE = re.compile(r"(你是说|你是想|你是问|你觉得|我建议|你可以|如果|比如|例如)")
 NOISE_RE = re.compile(
     r"(这个|那个|这里|那里|上面|下面|前面|后面|刚才|刚刚|画面|截图|评论区|你刚才|"
     r"继续这样|先这样|原文|第.{1,3}期|视频|封面|字幕|剪辑|"
@@ -280,4 +299,148 @@ def extract_from_turn(
         store,
         cands,
         source={"session_id": session_id, "turn": turn, "role": "auto"},
+    )
+
+
+def _agent_scope(layer: str, cwd: str | None) -> tuple[str, str]:
+    if layer in ("self", "relationship"):
+        return "global", "global"
+    if cwd:
+        return project_scope(cwd)
+    return "global", "global"
+
+
+def extract_agent_candidates(
+    user_text: str,
+    assistant_text: str = "",
+    cwd: str | None = None,
+) -> list[dict[str, Any]]:
+    """Rules for the main Agent's own memory.
+
+    This is intentionally separate from user memory: the same sentence can
+    mean "the user prefers X" and "the Agent learned Y", and those belong to
+    different memory subjects.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(
+        content: str,
+        layer: str,
+        kind: str,
+        importance: float,
+        quality: float,
+        confidence: float,
+        *,
+        state: str = "normal",
+        pinned: bool = False,
+    ) -> None:
+        content = textutil.truncate(textutil.clean_text(content), 320)
+        if len(content) < 5 or len(content) > 320 or textutil.looks_secret(content):
+            return
+        key = layer + "\x00" + content.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        scope, label = _agent_scope(layer, cwd)
+        out.append(
+            {
+                "owner_type": "agent",
+                "owner_id": "main",
+                "layer": layer,
+                "kind": kind,
+                "content": content,
+                "summary": textutil.truncate(content, 120),
+                "scope": scope,
+                "scope_label": label,
+                "importance": importance,
+                "quality": quality,
+                "confidence": confidence,
+                "pinned": pinned,
+                "state": state,
+                "tags": ["auto", "agent", layer],
+            }
+        )
+
+    # User-authored instructions about the Agent's identity and relationship.
+    for sent in textutil.split_sentences(user_text or ""):
+        s = sent.strip()
+        if len(s) < 5 or len(s) > 500 or textutil.looks_secret(s):
+            continue
+        if QUESTION_TAIL_RE.search(s) or QUESTION_RE.search(s):
+            continue
+        if AGENT_META_RE.search(s):
+            continue
+        if AGENT_LESSON_RE.search(s):
+            add(s, "procedural", "procedure", 0.66, 0.62, 0.68)
+        elif AGENT_IDENTITY_RE.search(s):
+            add(s, "self", "core", 0.7, 0.68, 0.72, pinned=bool(EXPLICIT_RE.search(s)))
+        elif AGENT_RELATION_RE.search(s):
+            add(s, "relationship", "decision", 0.64, 0.62, 0.68)
+
+    # Assistant-authored actions are episodic; only concrete outcomes are kept.
+    for sent in textutil.split_sentences(assistant_text or ""):
+        s = sent.strip()
+        if len(s) < 8 or len(s) > 360 or textutil.looks_secret(s):
+            continue
+        if QUESTION_TAIL_RE.search(s) or AGENT_META_RE.search(s):
+            continue
+        if AGENT_ACTION_RE.search(s) and not re.match(r"^(我|本助手)", s):
+            continue
+        if AGENT_LESSON_RE.search(s):
+            add(s, "procedural", "procedure", 0.62, 0.58, 0.62)
+        elif AGENT_PROMISE_RE.search(s):
+            add(s, "relationship", "decision", 0.62, 0.58, 0.62, state="promise")
+        elif AGENT_ACTION_RE.search(s):
+            add(s, "episodic", "episode", 0.5, 0.55, 0.58)
+    return out
+
+
+def apply_agent_candidates(
+    store: MemoryStore,
+    candidates: Iterable[dict[str, Any]],
+    source: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    added: list[dict[str, Any]] = []
+    for c in candidates:
+        try:
+            row = store.add_memory(
+                content=c["content"],
+                kind=c.get("kind", "fact"),
+                owner_type="agent",
+                owner_id=c.get("owner_id", "main"),
+                layer=c.get("layer"),
+                scope=c.get("scope", "global"),
+                scope_label=c.get("scope_label"),
+                summary=c.get("summary"),
+                tags=c.get("tags"),
+                source=source or {},
+                importance=c.get("importance", 0.6),
+                quality=c.get("quality"),
+                confidence=c.get("confidence", 0.65),
+                state=c.get("state", "normal"),
+                pinned=bool(c.get("pinned", False)),
+                dedupe=True,
+                dedupe_sim=0.95,
+            )
+            if not row.get("duplicate"):
+                added.append(row)
+        except Exception:
+            continue
+    return added
+
+
+def extract_agent_from_turn(
+    store: MemoryStore,
+    session_id: str,
+    turn: int,
+    user_text: str,
+    assistant_text: str = "",
+    cwd: str | None = None,
+) -> list[dict[str, Any]]:
+    cands = extract_agent_candidates(user_text, assistant_text, cwd=cwd)
+    return apply_agent_candidates(
+        store,
+        cands,
+        source={"session_id": session_id, "turn": turn, "role": "agent-auto"},
     )

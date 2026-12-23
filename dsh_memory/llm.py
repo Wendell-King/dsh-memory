@@ -91,7 +91,7 @@ def build_prompt(turns: list[dict[str, Any]], current_scope: str, current_label:
 ---END---
 
 请输出一个紧凑的 JSON 对象，结构如下：
-{{"summary":"80字以内的会话摘要，说明用户想做什么、结论/决定/待办", "memories":[{{"kind":"core|fact|decision|todo|procedure","content":"一条独立成句、以后脱离本会话也能看懂的长期记忆","importance":0.0到1.0,"confidence":0.0到1.0,"scope":"global|project","state":"normal|pending|scar|promise"}}]}}
+{{"summary":"80字以内的会话摘要，说明用户想做什么、结论/决定/待办", "memories":[{{"kind":"core|fact|decision|todo|procedure","content":"一条独立成句、以后脱离本会话也能看懂的长期记忆","importance":0.0到1.0,"confidence":0.0到1.0,"scope":"global|project","state":"normal|pending|scar|promise"}}], "agent_memories":[{{"layer":"self|episodic|procedural|working|relationship","kind":"core|fact|decision|todo|procedure|episode","content":"主 Agent 自己的经历、习惯、承诺或工作记忆","importance":0.0到1.0,"confidence":0.0到1.0,"state":"normal|pending|scar|promise"}}], "agent_persona":"仅当用户明确表达稳定人格/风格/边界时填写，200字以内；没有就留空"}}
 
 规则：
 1. 只收录长期有用、明确、稳定的信息：用户身份与偏好、事实、决定、待办、经验/流程。
@@ -103,7 +103,10 @@ def build_prompt(turns: list[dict[str, Any]], current_scope: str, current_label:
 7. 绝不输出任何密钥、令牌、密码、验证码。
 8. 只记录用户明确表达或确认的长期事实/偏好/决定；不要记录助手自己的建议、推测、过程叙述、反问或“你可以……”之类的话。
 9. 如果信息包含 URL、仓库名、文件路径、端口、版本号、命令等硬标识符，必须在 content 中完整保留，不要只写概括。
-10. 对一次性的新闻、股价、临时问答不要建立长期记忆；无法确定是否稳定时降低 confidence，宁缺毋滥。"""
+10. 对一次性的新闻、股价、临时问答不要建立长期记忆；无法确定是否稳定时降低 confidence，宁缺毋滥。
+11. agent_memories 是主 Agent 自己的记忆，不是用户记忆：self 只收稳定的人格/风格/职责，episodic 收它做过什么及结果，procedural 收学到的流程，working 收当前目标，relationship 收与用户的承诺/关系；最多 3 条，不要重复用户记忆。
+12. 如果用户明确要求“你以后/你要/你负责”这类人格或关系约定，可写入 self 或 relationship；不要因为一次寒暄就改变人格。
+13. agent_persona 只做稳定人格的压缩摘要，必须基于用户明确要求或长期稳定表现；没有新变化就留空。"""
 
 
 class LocalLLM:
@@ -168,7 +171,7 @@ class LocalLLM:
         prompt = build_prompt(turns, current_scope, current_label)
         raw = self.chat(
             [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
-            max_tokens=450,
+            max_tokens=700,
             temperature=0.2,
         )
         data = extract_json_object(raw)
@@ -227,7 +230,61 @@ class LocalLLM:
                     "tags": tags,
                 }
             )
-        return {"summary": textutil.truncate(summary, 600), "memories": memories}
+        agent_in = data.get("agent_memories") if isinstance(data.get("agent_memories"), list) else []
+        agent_memories: list[dict[str, Any]] = []
+        for m in agent_in[:4]:
+            if not isinstance(m, dict):
+                continue
+            content = textutil.clean_text(str(m.get("content") or ""))
+            if len(content) < 5 or len(content) > 500 or textutil.looks_secret(content):
+                continue
+            layer = str(m.get("layer") or "episodic").split("|")[0].strip().lower()
+            if layer not in ("self", "episodic", "procedural", "working", "relationship"):
+                layer = "episodic"
+            kind = canonical_kind(str(m.get("kind") or "fact").split("|")[0])
+            state = str(m.get("state") or "normal").split("|")[0]
+            if state not in ("normal", "pending", "scar", "promise"):
+                state = "normal"
+            try:
+                importance = float(m.get("importance", 0.6))
+            except (TypeError, ValueError):
+                importance = 0.6
+            try:
+                confidence = float(m.get("confidence", 0.7))
+            except (TypeError, ValueError):
+                confidence = 0.7
+            importance = max(0.0, min(1.0, importance))
+            confidence = max(0.0, min(1.0, confidence))
+            if layer in ("working", "procedural", "episodic") and current_scope != "global":
+                final_scope, label = current_scope, current_label
+            else:
+                final_scope, label = "global", "global"
+            agent_memories.append(
+                {
+                    "owner_type": "agent",
+                    "owner_id": "main",
+                    "layer": layer,
+                    "kind": kind,
+                    "content": content,
+                    "summary": textutil.truncate(content, 120),
+                    "scope": final_scope,
+                    "scope_label": label,
+                    "importance": importance,
+                    "quality": 0.68,
+                    "confidence": confidence,
+                    "pinned": False,
+                    "state": state,
+                    "tags": ["auto", "llm", "agent", layer],
+                }
+            )
+        return {
+            "summary": textutil.truncate(summary, 600),
+            "memories": memories,
+            "agent_memories": agent_memories,
+            "agent_persona": textutil.truncate(
+                textutil.clean_text(str(data.get("agent_persona") or "")), 1000
+            ),
+        }
 
 
 _default: LocalLLM | None = None

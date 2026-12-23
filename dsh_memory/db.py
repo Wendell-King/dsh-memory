@@ -6,7 +6,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT '',
     persona TEXT NOT NULL DEFAULT '',
+    persona_source TEXT NOT NULL DEFAULT 'auto',
     version INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -195,6 +196,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {ddl}")
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(agent_profiles)")}
+    if "persona_source" not in pcols:
+        conn.execute(
+            "ALTER TABLE agent_profiles ADD COLUMN persona_source TEXT NOT NULL DEFAULT 'auto'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_mem_block ON memories(block, archived, deleted_at)"
     )

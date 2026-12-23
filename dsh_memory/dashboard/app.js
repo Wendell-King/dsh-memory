@@ -463,7 +463,8 @@
     $("#agentName").value = p.name || "";
     $("#agentRole").value = p.role || "";
     $("#agentPersona").value = p.persona || "";
-    $("#agentVersion").textContent = `版本 v${p.version || 1} · 更新 ${fmtTime(p.updated_at)}`;
+    $("#agentVersion").textContent =
+      `版本 v${p.version || 1} · ${p.persona_source === "manual" ? "手动" : "自动"} · 更新 ${fmtTime(p.updated_at)}`;
     const versions = (data.versions || []).slice(0, 5);
     $("#agentHistory").textContent = versions.length
       ? "历史版本：" + versions.map((v) => `v${v.version} ${fmtTime(v.created_at)}`).join(" · ")

@@ -218,6 +218,7 @@ class MemoryStore:
                 "name": "主 Agent",
                 "role": "本地记忆管家",
                 "persona": "",
+                "persona_source": "auto",
                 "version": 1,
                 "created_at": now_ms(),
                 "updated_at": now_ms(),
@@ -231,13 +232,24 @@ class MemoryStore:
         role: str | None = None,
         persona: str | None = None,
         reason: str = "",
+        source: str = "manual",
     ) -> dict[str, Any]:
         old = self.get_agent_profile(agent_id)
+        if source == "auto" and old.get("persona_source") == "manual":
+            return old
         new_name = (name if name is not None else old.get("name") or "主 Agent").strip()[:80] or "主 Agent"
         new_role = (role if role is not None else old.get("role") or "").strip()[:160]
         new_persona = textutil.clean_text(
             persona if persona is not None else old.get("persona") or ""
         )[:6000]
+        if (
+            new_name == (old.get("name") or "")
+            and new_role == (old.get("role") or "")
+            and new_persona == (old.get("persona") or "")
+            and (source != "manual" or old.get("persona_source") == "manual")
+        ):
+            return old
+        new_source = "manual" if source != "auto" else (old.get("persona_source") or "auto")
         now = now_ms()
         version = int(old.get("version") or 1) + 1
         # Keep the previous snapshot before writing the new one.
@@ -255,9 +267,9 @@ class MemoryStore:
             (agent_id, version, new_name, new_role, new_persona, reason[:240], now),
         )
         self.conn.execute(
-            "UPDATE agent_profiles SET name=?, role=?, persona=?, version=?, updated_at=? "
+            "UPDATE agent_profiles SET name=?, role=?, persona=?, persona_source=?, version=?, updated_at=? "
             "WHERE agent_id=?",
-            (new_name, new_role, new_persona, version, now, agent_id),
+            (new_name, new_role, new_persona, new_source, version, now, agent_id),
         )
         self.conn.execute(
             "INSERT INTO activity(kind, detail_json, created_at) VALUES('agent_profile_updated', ?, ?)",

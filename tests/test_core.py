@@ -144,6 +144,32 @@ class CoreTests(unittest.TestCase):
         b = self.store.add_memory("同一条内容", kind="fact", owner_type="agent", scope="global")
         self.assertNotEqual(a["id"], b["id"])
 
+    def test_agent_auto_extraction(self):
+        cands = extract.extract_agent_candidates(
+            "以后你负责本地记忆。", "我已经完成数据库迁移，并验证了结果。"
+        )
+        layers = {c["layer"] for c in cands}
+        self.assertIn("self", layers)
+        self.assertIn("episodic", layers)
+        added = extract.apply_agent_candidates(self.store, cands, source={"role": "agent-auto"})
+        self.assertTrue(added)
+        rows = self.store.list_memories(owner_type="agent", limit=10)["items"]
+        self.assertTrue(rows)
+        self.assertTrue(all(r["owner_type"] == "agent" for r in rows))
+
+    def test_agent_persona_auto_and_manual_override(self):
+        p = self.store.update_agent_profile(persona="自动人格一", source="auto")
+        self.assertEqual(p["persona_source"], "auto")
+        self.assertEqual(p["version"], 2)
+        p = self.store.update_agent_profile(persona="自动人格二", source="auto")
+        self.assertEqual(p["version"], 3)
+        p = self.store.update_agent_profile(persona="手动人格", source="manual")
+        self.assertEqual(p["persona_source"], "manual")
+        v = p["version"]
+        p = self.store.update_agent_profile(persona="自动覆盖", source="auto")
+        self.assertEqual(p["persona"], "手动人格")
+        self.assertEqual(p["version"], v)
+
     def test_chunking_keeps_heading(self):
         text = "# 标题\n\n段落一\n\n## 子节\n\n" + ("内容" * 500)
         chunks = chunk_text(text, max_chars=300)
