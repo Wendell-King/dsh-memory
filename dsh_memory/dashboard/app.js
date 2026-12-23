@@ -480,7 +480,10 @@
     const data = await api(`/api/memories?limit=50&owner_type=agent&owner_id=main&layer=${encodeURIComponent(layer)}`);
     const box = $("#agentMemList");
     const items = data.items || [];
-    if (!items.length) { box.innerHTML = `<div class="empty">这一层还没有记忆</div>`; return; }
+    if (!items.length) {
+      box.innerHTML = `<div class="empty">这一层还没有自动提取的记忆；继续对话或等后台整理后会生成</div>`;
+      return;
+    }
     box.innerHTML = items.map((m) => {
       const info = G.kindInfo(m.kind);
       return `<div class="mem-card" data-agent-open="${m.id}">
