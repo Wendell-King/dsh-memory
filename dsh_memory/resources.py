@@ -63,8 +63,18 @@ def snapshot(interval: float = 0.2) -> dict[str, Any]:
         load1, load5, load15 = os.getloadavg()
     except OSError:
         load1 = load5 = load15 = None
+    cpu = cpu_percent(interval)
+    load_percent = None
+    if load1 is not None:
+        load_percent = max(0.0, min(100.0, (float(load1) / max(1, os.cpu_count() or 1)) * 100.0))
+    # Some proot/container /proc/stat views only advance the idle counter.
+    # In that case the 1-minute load average is a safer approximation than
+    # reporting a fake 0% and starting the LLM under heavy load.
+    if cpu is None or (cpu < 1.0 and load_percent is not None and load_percent > 5.0):
+        cpu = load_percent
     return {
-        "cpu_percent": cpu_percent(interval),
+        "cpu_percent": cpu,
+        "cpu_source": "proc_stat" if cpu is not None and load_percent is not None and cpu != load_percent else ("loadavg" if load_percent is not None else None),
         "memory_available_mb": memory_available_mb(),
         "load1": load1,
         "load5": load5,
