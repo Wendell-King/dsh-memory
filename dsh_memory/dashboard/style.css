@@ -68,6 +68,7 @@ a { color: var(--accent); text-decoration: none; }
 .view.active { display: block; }
 #view-galaxy { padding: 0; overflow: hidden; background: radial-gradient(ellipse at 50% 45%, #0b1738 0%, #050816 55%, #02030a 100%); }
 #view-galaxy.active { display: block; }
+#view-galaxy .panel { backdrop-filter: none; background: rgba(8, 15, 34, .86); }
 
 .eyebrow { font-size: 10px; letter-spacing: .18em; color: var(--accent); opacity: .85; margin-bottom: 2px; }
 h1, h2, h3 { margin: 0; font-weight: 650; }
