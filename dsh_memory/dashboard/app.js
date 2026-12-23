@@ -457,7 +457,7 @@
 
   // ------------------------------------------------------------ agent self
   async function loadAgent() {
-    const data = await api("/api/agent");
+    const [data, res] = await Promise.all([api("/api/agent"), api("/api/resources")]);
     state.agent = data;
     const p = data.profile || {};
     $("#agentName").value = p.name || "";
@@ -473,6 +473,12 @@
     $("#agentLayers").innerHTML = LAYER_KEYS.map((k) =>
       `<div><span>${LAYER_LABEL[k]}</span><b>${layers[k] || 0}</b></div>`
     ).join("");
+    const m = res.metrics || {}, t = res.thresholds || {};
+    $("#agentResources").textContent =
+      `LLM 整理调度：CPU ${m.cpu_percent == null ? "—" : Number(m.cpu_percent).toFixed(0) + "%"} · ` +
+      `可用内存 ${m.memory_available_mb == null ? "—" : (Number(m.memory_available_mb) / 1024).toFixed(1) + "GB"} · ` +
+      `阈值 CPU≤${t.llm_cpu_max_percent}% / 内存≥${t.llm_mem_min_available_mb}MB · ` +
+      `每 ${t.llm_trigger_turns} 轮触发 · ${res.ok ? "当前可运行" : "当前等待：" + res.reason}`;
     await loadAgentMem();
   }
   async function loadAgentMem() {
@@ -541,6 +547,11 @@
             <option value="1" ${String(s.llm_enabled ?? "1") === "1" ? "selected" : ""}>开启（后台整理，较慢）</option>
             <option value="0" ${String(s.llm_enabled ?? "1") === "0" ? "selected" : ""}>关闭（仅规则抽取）</option>
           </select></label>
+        <label class="field">LLM 触发间隔（轮）<input class="input" data-key="llm_trigger_turns" value="${esc(s.llm_trigger_turns || "8")}"></label>
+        <label class="field">LLM 最高 CPU 占用（%）<input class="input" data-key="llm_cpu_max_percent" value="${esc(s.llm_cpu_max_percent || "60")}"></label>
+        <label class="field">LLM 最低可用内存（MB）<input class="input" data-key="llm_mem_min_available_mb" value="${esc(s.llm_mem_min_available_mb || "1200")}"></label>
+        <label class="field">LLM 检查间隔（秒）<input class="input" data-key="llm_check_interval_seconds" value="${esc(s.llm_check_interval_seconds || "5")}"></label>
+        <label class="field">最长等待后强制整理（秒）<input class="input" data-key="llm_max_defer_seconds" value="${esc(s.llm_max_defer_seconds || "600")}"></label>
         <button class="btn primary small" id="saveBudget">保存预算</button>
       </div>
       <div class="panel">

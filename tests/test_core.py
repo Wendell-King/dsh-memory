@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dsh_memory import extract, textutil
+from dsh_memory import extract, resources, textutil
 from dsh_memory.ingest import chunk_text
 from dsh_memory.mcp_server import McpServer, TOOLS
 from dsh_memory.store import MemoryStore
@@ -169,6 +169,29 @@ class CoreTests(unittest.TestCase):
         p = self.store.update_agent_profile(persona="自动覆盖", source="auto")
         self.assertEqual(p["persona"], "手动人格")
         self.assertEqual(p["version"], v)
+
+    def test_llm_resource_gate(self):
+        ok, _ = resources.evaluate(
+            {"cpu_percent": 20.0, "memory_available_mb": 2400.0},
+            cpu_max_percent=60, mem_min_mb=1200,
+        )
+        self.assertTrue(ok)
+        ok, reason = resources.evaluate(
+            {"cpu_percent": 80.0, "memory_available_mb": 2400.0},
+            cpu_max_percent=60, mem_min_mb=1200,
+        )
+        self.assertFalse(ok)
+        self.assertIn("cpu", reason)
+        ok, _ = resources.evaluate(
+            {"cpu_percent": 20.0, "memory_available_mb": 500.0},
+            cpu_max_percent=60, mem_min_mb=1200,
+        )
+        self.assertFalse(ok)
+        ok, _ = resources.evaluate(
+            {"cpu_percent": 95.0, "memory_available_mb": 1200.0},
+            cpu_max_percent=60, mem_min_mb=1200, hard_mem_min_mb=900, force=True,
+        )
+        self.assertTrue(ok)
 
     def test_chunking_keeps_heading(self):
         text = "# 标题\n\n段落一\n\n## 子节\n\n" + ("内容" * 500)

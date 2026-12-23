@@ -11,6 +11,7 @@
 - **全局一个库**：跨工作区、跨会话检索；每条记忆带 `scope`（`global` / `project:<id>` / `session:<id>`），写入时按作用域隔离，去重与冲突只在本作用域内合并。
 - **本地向量 + 关键词 + 重排**：`bge-m3`（ONNX int8，1024 维）+ SQLite FTS5，RRF 融合后按查询覆盖率、实体重叠、质量、置信度、热度和作用域重排；低相关候选有阈值，不会硬凑结果。
 - **零外部 token 的记忆维护**：规则抽取 + 本地 Qwen2.5-3B-Instruct（默认）或 Qwen3-4B-Instruct-2507（可选）后台蒸馏；不调用任何外部 LLM。
+- **LLM 整理调度**：每 8 轮或会话结束触发一次，只有在 CPU 占用 ≤ 60%、可用内存 ≥ 1200MB 时才真正启动；高负载会延迟，超过 10 分钟且内存仍高于硬下限时强制整理，避免长期不更新。
 - **自动捕获 + 自动召回**：dsh Cordis 插件在回合结束时把对话交给后台任务，在每轮第一步之前按预算注入一段记忆索引。
 - **单主 Agent 自我记忆**：当前只启用一个主 Agent；记忆分为 `self` / `user` / `episodic` / `procedural` / `working` / `relationship`；规则和本地 LLM 会从对话中自动提取、去重和替代，人格档案自动生成并版本化，手动保存后停止自动覆盖。
 - **预算可控**：单轮注入上限默认 300 tokens、硬上限 400（均可在设置里调整）；会随上下文按比例缩放，每次注入的真实 token 记入 `inject_log`，看板可查。
@@ -146,6 +147,11 @@ python3 -m dsh_memory embed-test
 | `archive_after_days` | 14 | 归档判定天数 |
 | `archive_below_heat` | 0.6 | 归档热度阈值 |
 | `llm_enabled` | 1 | 是否启用本地 LLM 蒸馏 |
+| `llm_trigger_turns` | 8 | 每多少轮触发一次 LLM 整理 |
+| `llm_cpu_max_percent` | 60 | LLM 启动的最高 CPU 占用 |
+| `llm_mem_min_available_mb` | 1200 | LLM 启动的最低可用内存（MB） |
+| `llm_check_interval_seconds` | 5 | 资源不满足时的检查间隔 |
+| `llm_max_defer_seconds` | 600 | 最长延迟后尝试强制整理 |
 | `dashboard_token` | 自动生成 | 看板令牌 |
 
 ## 数据与备份

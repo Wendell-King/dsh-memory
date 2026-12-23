@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, config, db, extract, textutil
+from . import __version__, config, db, extract, resources, textutil
 from .store import MemoryStore, now_ms, project_scope
 
 MS_DAY = 86_400_000
@@ -59,6 +59,7 @@ class Service:
         self.stop_event = threading.Event()
         self.token = self._ensure_token(no_auth)
         self._last_housekeeping = 0.0
+        self._llm_last_defer_log = 0.0
         self.worker_version = __version__
         self._ensure_defaults()
         self._recover_jobs()
@@ -199,12 +200,7 @@ class Service:
                 "agent_added": len(agent_added), "agent_ids": [a["id"] for a in agent_added],
             },
         )
-        if turn > 0 and turn % 24 == 0 and self._llm_available():
-            self.enqueue(
-                "llm_distill_session",
-                {"session_id": session_id, "up_to_turn": turn, "cwd": cwd},
-                priority=-1, max_attempts=1,
-            )
+        self._maybe_enqueue_llm(session_id, cwd, turn)
 
     def _job_session_summary(self, payload: dict[str, Any]) -> None:
         session_id = str(payload.get("session_id") or "")
@@ -231,12 +227,8 @@ class Service:
             self.store.conn.commit()
         self.store.log_activity("session_summarized", {"session_id": session_id})
         total_chars = sum(len((t.get("user_text") or "") + (t.get("assistant_text") or "")) for t in turns)
-        if self._llm_available() and (len(turns) >= 2 or total_chars > 300):
-            self.enqueue(
-                "llm_distill_session",
-                {"session_id": session_id, "cwd": cwd, "up_to_turn": None},
-                priority=-1, max_attempts=1,
-            )
+        if len(turns) >= 2 or total_chars > 300:
+            self._enqueue_llm(session_id, cwd, up_to_turn=None)
 
     def _llm_available(self) -> bool:
         if not config.llm_enabled():
@@ -248,6 +240,51 @@ class Service:
             return p.exists() and p.stat().st_size > 100_000_000
         except Exception:
             return False
+
+    def _llm_pending(self, session_id: str | None = None) -> bool:
+        with self.lock:
+            if session_id:
+                row = self.store.conn.execute(
+                    "SELECT 1 FROM jobs WHERE kind='llm_distill_session' "
+                    "AND status IN ('pending','running') AND payload_json LIKE ? LIMIT 1",
+                    (f'%"session_id": "{session_id}"%',),
+                ).fetchone()
+            else:
+                row = self.store.conn.execute(
+                    "SELECT 1 FROM jobs WHERE kind='llm_distill_session' "
+                    "AND status IN ('pending','running') LIMIT 1"
+                ).fetchone()
+        return row is not None
+
+    def _last_distilled_turn(self, session_id: str) -> int:
+        with self.lock:
+            row = self.store.conn.execute(
+                "SELECT meta_json FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        if not row:
+            return 0
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            return int(meta.get("last_distilled_turn") or 0)
+        except Exception:
+            return 0
+
+    def _enqueue_llm(self, session_id: str, cwd: str | None, up_to_turn: int | None = None) -> int | None:
+        if not session_id or not self._llm_available() or self._llm_pending(session_id):
+            return None
+        return self.enqueue(
+            "llm_distill_session",
+            {"session_id": session_id, "up_to_turn": up_to_turn, "cwd": cwd},
+            priority=-1, max_attempts=1,
+        )
+
+    def _maybe_enqueue_llm(self, session_id: str, cwd: str | None, turn: int) -> int | None:
+        if turn <= 0:
+            return None
+        trigger = max(1, self.store.setting_int("llm_trigger_turns", 8))
+        if turn - self._last_distilled_turn(session_id) < trigger:
+            return None
+        return self._enqueue_llm(session_id, cwd, up_to_turn=turn)
 
     def _job_llm_distill_session(self, payload: dict[str, Any]) -> None:
         from .llm import get_llm
@@ -337,15 +374,15 @@ class Service:
                         {"session_id": session_id, "error": str(exc)[:200]},
                     )
             summary = result.get("summary") or ""
+            srow = self.store.conn.execute(
+                "SELECT * FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            try:
+                smeta = json.loads(srow["meta_json"] or "{}") if srow else {}
+            except Exception:
+                smeta = {}
+            smeta["last_distilled_turn"] = end
             if summary:
-                srow = self.store.conn.execute(
-                    "SELECT * FROM sessions WHERE session_id=?", (session_id,)
-                ).fetchone()
-                try:
-                    smeta = json.loads(srow["meta_json"] or "{}") if srow else {}
-                except Exception:
-                    smeta = {}
-                smeta["last_distilled_turn"] = end
                 content = f"会话摘要 · {summary}"
                 self.store.add_memory(
                     content=textutil.truncate(content, 800), kind="episode", scope=scope,
@@ -357,6 +394,11 @@ class Service:
                 self.store.conn.execute(
                     "UPDATE sessions SET summary=?, meta_json=?, updated_at=? WHERE session_id=?",
                     (textutil.truncate(summary, 600), json.dumps(smeta, ensure_ascii=False), now_ms(), session_id),
+                )
+            else:
+                self.store.conn.execute(
+                    "UPDATE sessions SET meta_json=?, updated_at=? WHERE session_id=?",
+                    (json.dumps(smeta, ensure_ascii=False), now_ms(), session_id),
                 )
             self.store.conn.commit()
         self.store.log_activity(
@@ -459,6 +501,45 @@ class Service:
         except Exception:
             pass
         while not self.stop_event.is_set():
+            if not self._llm_pending():
+                self.stop_event.wait(1.0)
+                continue
+            metrics = resources.snapshot(0.2)
+            with self.lock:
+                pending_row = self.store.conn.execute(
+                    "SELECT MIN(created_at) AS t FROM jobs WHERE kind='llm_distill_session' "
+                    "AND status='pending'"
+                ).fetchone()
+            pending_age = (
+                max(0.0, (now_ms() - int(pending_row["t"])) / 1000.0)
+                if pending_row and pending_row["t"] else 0.0
+            )
+            force = pending_age >= self.store.setting_float("llm_max_defer_seconds", 600)
+            ok, reason = resources.evaluate(
+                metrics,
+                cpu_max_percent=self.store.setting_float("llm_cpu_max_percent", 60),
+                mem_min_mb=self.store.setting_float("llm_mem_min_available_mb", 1200),
+                hard_mem_min_mb=self.store.setting_float("llm_hard_mem_min_mb", 900),
+                force=force,
+            )
+            if not ok:
+                now = time.time()
+                if now - getattr(self, "_llm_last_defer_log", 0.0) > 60:
+                    self._llm_last_defer_log = now
+                    self.store.log_activity(
+                        "llm_deferred",
+                        {
+                            "reason": reason,
+                            "cpu_percent": metrics.get("cpu_percent"),
+                            "memory_available_mb": metrics.get("memory_available_mb"),
+                            "pending_age_seconds": round(pending_age, 1),
+                            "force": force,
+                        },
+                    )
+                self.stop_event.wait(
+                    max(1.0, self.store.setting_float("llm_check_interval_seconds", 5))
+                )
+                continue
             job = self._claim_job(only_kind="llm_distill_session")
             if job:
                 try:
@@ -789,6 +870,26 @@ class HttpHandler(BaseHTTPRequestHandler):
                     "versions": s.agent_profile_versions(limit=10),
                     "by_layer": st.get("by_layer", {}),
                     "by_owner": st.get("by_owner", {}),
+                })
+                return
+            if path == "/api/resources":
+                metrics = resources.snapshot(0.2)
+                ok, reason = resources.evaluate(
+                    metrics,
+                    cpu_max_percent=s.setting_float("llm_cpu_max_percent", 60),
+                    mem_min_mb=s.setting_float("llm_mem_min_available_mb", 1200),
+                    hard_mem_min_mb=s.setting_float("llm_hard_mem_min_mb", 900),
+                )
+                self._json({
+                    "metrics": metrics,
+                    "thresholds": {
+                        "llm_trigger_turns": s.setting_int("llm_trigger_turns", 8),
+                        "llm_cpu_max_percent": s.setting_float("llm_cpu_max_percent", 60),
+                        "llm_mem_min_available_mb": s.setting_float("llm_mem_min_available_mb", 1200),
+                        "llm_max_defer_seconds": s.setting_float("llm_max_defer_seconds", 600),
+                    },
+                    "ok": ok,
+                    "reason": reason,
                 })
                 return
             if path == "/api/memories":

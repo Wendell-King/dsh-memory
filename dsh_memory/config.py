@@ -67,4 +67,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "dashboard_port": "3847",
     "dashboard_token": "",
     "llm_enabled": "1",
+    "llm_trigger_turns": "8",
+    "llm_cpu_max_percent": "60",
+    "llm_mem_min_available_mb": "1200",
+    "llm_hard_mem_min_mb": "900",
+    "llm_check_interval_seconds": "5",
+    "llm_max_defer_seconds": "600",
 }
