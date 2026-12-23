@@ -5,9 +5,13 @@ models/
 *.db
 *.db-wal
 *.db-shm
+*.bak
+*.bak.*
 backups/
 dashboard-token
 dashboard-url.txt
+voice-examples/
+voice-exports/
 worker.json
 worker.pid
 worker.sock

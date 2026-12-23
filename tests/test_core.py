@@ -184,7 +184,7 @@ class CoreTests(unittest.TestCase):
         self.assertIn(persona.CORE_PERSONA, ctx["text"])
 
     def test_voice_offline_feedback_and_injection(self):
-        r = voice.observe_turn(self.store, "s1", 1, "太 AI 了，短一点，别列点")
+        r = voice.observe_turn(self.store, "s1", 1, "机器人味太重，短一点，别列点")
         self.assertIn("ai_flavor", r["feedback"])
         snap = voice.profile_snapshot(self.store)
         self.assertTrue(snap["profile"]["rules"])

@@ -521,7 +521,7 @@
     $("#voiceRules").textContent = rules.length
       ? `当前规则：${rules.join("；")}` +
         (f.samples ? ` · 样本 ${f.samples} 条，平均 ${f.avg_chars} 字` : "")
-      : "当前规则：暂无。直接说“太 AI 了”“短一点”“别列点”，下一轮就会生效。";
+      : "当前规则：暂无。直接说“模板味太重”“短一点”“别列点”，下一轮就会生效。";
     const ex = (data.examples || []).filter((e) => e.active).slice(0, 8);
     const exBox = $("#voiceExamples");
     exBox.innerHTML = ex.length
