@@ -3,9 +3,10 @@
   "version": "0.1.1",
   "private": true,
   "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Local offline memory for DeepSeek Harness: automatic capture, budgeted recall, and a LAN dashboard.",
   "main": "index.js",
-  "files": ["index.js", "cordis.patch.yml", "package.json"],
+  "files": ["index.js", "cordis.patch.yml", "package.json", "LICENSE"],
   "engines": {
     "node": ">=20",
     "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"

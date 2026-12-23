@@ -1,5 +1,7 @@
 # dsh-memory · 本地离线记忆系统
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 ![记忆银河看板](docs/preview.png)
 
 > 预览图使用脱敏示例数据；仓库不包含本地数据库、模型权重、个人会话记录或看板令牌。
@@ -165,4 +167,6 @@ python3 -m dsh_memory embed-test
 
 ## License
 
-MIT
+This project is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)**, a source-available license derived from MIT. It grants MIT-style permissions to everyone except Anthropic, PBC and its affiliates, personnel acting on its behalf, and Anthropic-operated crawlers, training/evaluation pipelines, products, and internal research models. See [LICENSE](LICENSE) for the full text.
+
+The project adopts MITNC to align with the open-source community's stance against Anthropic's restrictions on public LLM pretraining research while keeping its own internal research models unrestricted. MITNC is not an OSI-approved open-source license.
