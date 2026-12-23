@@ -175,6 +175,9 @@ input[type=range] { width: 100%; accent-color: #6fb7ff; margin: 8px 0 2px; }
 .mem-main { min-width: 0; cursor: pointer; }
 .mem-content { color: var(--text); font-size: 13px; white-space: pre-wrap; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .mem-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; color: var(--muted); font-size: 11px; margin-top: 6px; align-items: center; }
+.mem-card.voice-card { grid-template-columns: 1fr; }
+.voice-card .mem-main { cursor: default; }
+.voice-card .mem-content { -webkit-line-clamp: 4; }
 .tag { background: rgba(110, 150, 255, .1); border: 1px solid rgba(110, 150, 255, .18); color: #b9cdf7; padding: 1px 6px; border-radius: 5px; font-size: 10px; }
 .mem-actions { display: flex; gap: 4px; }
 .mem-actions button { background: transparent; border: 1px solid transparent; color: var(--dim); border-radius: 7px; padding: 4px 6px; }

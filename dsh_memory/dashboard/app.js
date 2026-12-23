@@ -525,7 +525,7 @@
     const ex = (data.examples || []).filter((e) => e.active).slice(0, 8);
     const exBox = $("#voiceExamples");
     exBox.innerHTML = ex.length
-      ? ex.map((e) => `<div class="mem-card">
+      ? ex.map((e) => `<div class="mem-card voice-card">
           <div class="mem-main">
             <div class="mem-content">${esc(e.text)}</div>
             <div class="mem-meta">
