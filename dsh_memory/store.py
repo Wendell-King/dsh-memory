@@ -1051,12 +1051,27 @@ class MemoryStore:
             coverage = (len(qterms & doc_terms) / len(qterms)) if qterms else 0.0
             exact = bool(query_norm and query_norm in re.sub(r"\s+", "", (d.get("content") or "").lower()))
             semantic_floor = self.setting_float("search_min_semantic", 0.45)
-            if not exact and sim < semantic_floor and coverage < 0.25:
+            entity_overlap = self._entity_overlap(d["id"], qentities)
+            doc_text = " ".join([
+                d.get("content") or "", d.get("summary") or "",
+                " ".join(d.get("tags") or []),
+            ]).lower()
+            specific_tokens = {
+                t for t in qterms
+                if t.isascii() and len(t) >= 3 and t not in textutil.STOP_WORDS
+            }
+            specific_hit = any(t in doc_text for t in specific_tokens)
+            if (
+                not exact
+                and sim < semantic_floor
+                and coverage < 0.25
+                and entity_overlap <= 0
+                and not specific_hit
+            ):
                 # A dense ranking always has a "top" item, even when every
                 # embedding is a poor match.  Do not let rank alone turn a
                 # low-similarity, low-overlap item into a recalled memory.
                 continue
-            entity_overlap = self._entity_overlap(d["id"], qentities)
             quality = float(d.get("quality") or 0.6)
             confidence = float(d.get("confidence") or 0.7)
             block_mult = {"core": 1.08, "working": 1.0, "episodic": 0.93, "reference": 0.95}.get(
@@ -1085,6 +1100,7 @@ class MemoryStore:
                     "dense_rank": dr,
                     "lexical_coverage": round(coverage, 4),
                     "entity_overlap": round(entity_overlap, 4),
+                    "specific_hit": specific_hit,
                     "exact_match": exact,
                     "block": d.get("block") or "working",
                     "heat": round(heat, 3),
@@ -1211,6 +1227,15 @@ class MemoryStore:
         requested_budget = int(budget_tokens or self.setting_int("inject_budget_tokens", 450))
         requested_budget = max(32, requested_budget)
         hard_max = self.setting_int("inject_max_tokens", 600)
+        raw_query = query
+        query = textutil.clean_query(query)
+        if not query:
+            query = raw_query
+        specific_query = textutil.query_has_specific_terms(query)
+        query_terms = textutil.query_terms(query)
+        strict_terms = {
+            t.lower() for t in query_terms if t.isascii() and len(t) >= 3
+        } | {name.lower() for name, _ in textutil.extract_entities(query)}
         mode = persona.select_mode(query)
         top_k = top_k or self.setting_int("inject_top_k", 5)
         min_score = self.setting_float("inject_min_score", 0.35)
@@ -1298,6 +1323,13 @@ class MemoryStore:
         for r in core_items[:3]:
             if r["id"] in exclude_ids:
                 continue
+            if "identity" in (r.get("tags") or []):
+                hay = ((r.get("summary") or "") + " " + (r.get("content") or "")).lower()
+                if specific_query:
+                    if not any(t in hay for t in strict_terms):
+                        continue
+                elif not any(t in hay for t in query_terms if len(t) > 1):
+                    continue
             line = f"- [user·core·{r['scope_label'] or r['scope']}] {textutil.truncate(r['summary'] or r['content'], 110)}"
             t = textutil.estimate_tokens(line)
             if t > core_budget:
@@ -1313,7 +1345,19 @@ class MemoryStore:
                 continue
             if r["score"] < min_score:
                 continue
+            # With the real embedding model, a weak dense score should not be
+            # rescued by an incidental lexical overlap. Exact whole-query
+            # matches remain allowed. The hashing test embedder has no useful
+            # semantic scale, so keep tests lexical-only.
+            semantic_floor = getattr(self.embedder, "name", "") not in ("", "hash-256")
+            if semantic_floor and r["dense_sim"] < min_sim and not r.get("exact_match"):
+                continue
             if r["dense_sim"] < min_sim and r["lex_rank"] is None and not r.get("via_graph"):
+                continue
+            # Entity/identifier queries should not pull in generic preferences
+            # just because a vector happens to be nearby.  Require a lexical,
+            # entity, or graph hit for these queries.
+            if specific_query and not r.get("specific_hit") and not r.get("entity_overlap"):
                 continue
             owner_label = r.get("owner_type") or "user"
             layer_label = r.get("layer") or "user"
@@ -1341,6 +1385,26 @@ class MemoryStore:
                 + "\n".join(lines)
                 + "\n</memory-index>"
             )
+        used_ids = {r["id"] for r in used}
+        debug: list[dict[str, Any]] = []
+        for r in results[:12]:
+            if r["id"] in exclude_ids:
+                reason = "excluded"
+            elif r["id"] in used_ids:
+                reason = "injected"
+            elif r["score"] < min_score:
+                reason = "below_score"
+            elif r["dense_sim"] < min_sim and r.get("lex_rank") is None and not r.get("via_graph"):
+                reason = "below_semantic"
+            elif specific_query and not r.get("specific_hit") and not r.get("entity_overlap"):
+                reason = "specific_miss"
+            else:
+                reason = "budget_or_not_selected"
+            debug.append({
+                "id": r["id"], "score": r.get("score"), "dense_sim": r.get("dense_sim"),
+                "lex_rank": r.get("lex_rank"), "entity_overlap": r.get("entity_overlap"),
+                "specific_hit": bool(r.get("specific_hit")), "reason": reason,
+            })
         return {
             "text": "\n".join(parts),
             "memories": used,
@@ -1350,6 +1414,9 @@ class MemoryStore:
             "mode": mode,
             "mode_label": persona.MODES[mode]["label"],
             "voice": voice_block,
+            "query_used": query,
+            "specific_query": specific_query,
+            "debug": debug,
         }
 
     # ---------------------------------------------------------------- stats
@@ -1443,11 +1510,20 @@ class MemoryStore:
         }
 
     def log_inject(self, session_id: str | None, turn: int | None, step: int | None,
-                   memory_ids: list[int], tokens: int, ratio: float | None = None) -> None:
+                   memory_ids: list[int], tokens: int, ratio: float | None = None,
+                   query: str = "", specific_query: bool = False,
+                   debug: list[dict[str, Any]] | None = None) -> None:
+        qhash = hashlib.sha256((query or "").encode("utf-8")).hexdigest()[:16] if query else None
+        qterms = sorted(textutil.query_terms(query))[:24] if query else []
         self.conn.execute(
-            "INSERT INTO inject_log(session_id, turn, step, memory_ids, tokens, ratio, created_at) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (session_id, turn, step, json.dumps(memory_ids), int(tokens), ratio, now_ms()),
+            "INSERT INTO inject_log(session_id, turn, step, memory_ids, tokens, ratio, "
+            "query_hash, query_terms, specific_query, debug_json, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                session_id, turn, step, json.dumps(memory_ids), int(tokens), ratio,
+                qhash, json.dumps(qterms, ensure_ascii=False), 1 if specific_query else 0,
+                json.dumps(debug or [], ensure_ascii=False), now_ms(),
+            ),
         )
         self.conn.commit()
 

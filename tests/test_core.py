@@ -98,6 +98,39 @@ class CoreTests(unittest.TestCase):
         self.assertIn("identifier", c[0]["tags"])
         self.assertIn("github.com/example/demo", c[0]["content"])
 
+    def test_assistant_and_automated_text_do_not_pollute_user_memory(self):
+        self.assertEqual(
+            extract.extract_from_turn(
+                self.store, "s1", 1, "好的。", "结论是：项目使用 SQLite 存储记忆。"
+            ),
+            [],
+        )
+        automated = "<goal_round>\nObjective: \"继续 ALPHA 示例项目研究\"\nRound: 9/10"
+        self.assertTrue(textutil.is_automated_text(automated))
+        self.assertEqual(
+            extract.extract_from_turn(
+                self.store, "s1", 2, automated, "结论是：项目使用 SQLite 存储记忆。"
+            ),
+            [],
+        )
+        self.assertIn("ALPHA", textutil.clean_query(automated))
+
+    def test_specific_query_filters_unrelated_memories(self):
+        self.store.add_memory(
+            "ALPHA 示例项目关注指标评估。",
+            kind="decision", scope="global",
+        )
+        self.store.add_memory(
+            "示例环境没有安装演示工具，改用内置组件。",
+            kind="fact", scope="global",
+        )
+        res = self.store.build_context(
+            "ALPHA 示例项目资料", budget_tokens=400, top_k=5
+        )
+        self.assertTrue(res["specific_query"])
+        self.assertIn("ALPHA", res["text"])
+        self.assertNotIn("演示工具", res["text"])
+
     def test_blocks_and_supersede(self):
         core = self.store.add_memory("用户偏好简洁直接的回答。", kind="core", importance=0.9)
         old = self.store.add_memory("项目使用 SQLite 存储记忆。", kind="fact", scope="project:demo")

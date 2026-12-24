@@ -294,11 +294,18 @@ def extract_from_turn(
     assistant_text: str = "",
     cwd: str | None = None,
 ) -> list[dict[str, Any]]:
-    cands = extract_candidates(user_text, assistant_text, cwd=cwd)
+    if textutil.is_automated_text(user_text):
+        return []
+    # User memory must come from the user's own words.  Assistant conclusions
+    # belong to the Agent's episodic/procedural memory, not the user profile.
+    cands = extract_candidates(user_text, assistant_text, cwd=cwd, include_assistant=False)
     return apply_candidates(
         store,
         cands,
-        source={"session_id": session_id, "turn": turn, "role": "auto"},
+        source={
+            "session_id": session_id, "turn": turn, "role": "auto",
+            "source_kind": "user", "review_state": "auto",
+        },
     )
 
 
@@ -438,9 +445,14 @@ def extract_agent_from_turn(
     assistant_text: str = "",
     cwd: str | None = None,
 ) -> list[dict[str, Any]]:
+    if textutil.is_automated_text(user_text):
+        user_text = ""
     cands = extract_agent_candidates(user_text, assistant_text, cwd=cwd)
     return apply_agent_candidates(
         store,
         cands,
-        source={"session_id": session_id, "turn": turn, "role": "agent-auto"},
+        source={
+            "session_id": session_id, "turn": turn, "role": "agent-auto",
+            "source_kind": "agent", "review_state": "auto",
+        },
     )

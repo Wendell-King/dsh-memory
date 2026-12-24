@@ -29,7 +29,7 @@ def transcript_for_llm(turns: list[dict[str, Any]], max_chars: int = 2000) -> st
         u = textutil.clean_text(t.get("user_text") or "")
         a = textutil.clean_text(t.get("assistant_text") or "")
         chunk = ""
-        if u:
+        if u and not textutil.is_automated_text(u):
             chunk += "用户：" + textutil.truncate(u, 400) + "\n"
         if a:
             chunk += "助手：" + textutil.truncate(a, 500) + "\n"

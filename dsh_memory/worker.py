@@ -211,13 +211,19 @@ class Service:
             self.store, session_id, turn, user_text, assistant_text, cwd=cwd
         )
         voice_result = {}
-        try:
-            voice_result = voice.observe_turn(self.store, session_id, turn, user_text)
-        except Exception as exc:
-            self.store.log_activity(
-                "voice_observe_failed",
-                {"session_id": session_id, "turn": turn, "error": str(exc)[:200]},
-            )
+        if not textutil.is_automated_text(user_text):
+            try:
+                voice_result = voice.observe_turn(self.store, session_id, turn, user_text)
+            except Exception as exc:
+                self.store.log_activity(
+                    "voice_observe_failed",
+                    {"session_id": session_id, "turn": turn, "error": str(exc)[:200]},
+                )
+        self.store.conn.execute(
+            "UPDATE turns SET processed=1 WHERE session_id=? AND turn=?",
+            (session_id, turn),
+        )
+        self.store.conn.commit()
         self.store.log_activity(
             "turn_extracted",
             {
@@ -356,7 +362,10 @@ class Service:
                     row = self.store.add_memory(
                         content=cand["content"], kind=cand["kind"], scope=cand["scope"],
                         scope_label=cand.get("scope_label"), summary=cand.get("summary"),
-                        tags=cand.get("tags"), source={"session_id": session_id, "role": "llm-distill"},
+                        tags=cand.get("tags"), source={
+                            "session_id": session_id, "role": "llm-distill",
+                            "source_kind": "llm-user", "review_state": "auto",
+                        },
                         importance=cand.get("importance", 0.6), state=cand.get("state", "normal"),
                         quality=cand.get("quality"), confidence=cand.get("confidence", 0.7),
                         pinned=bool(cand.get("pinned", False)),
@@ -374,7 +383,10 @@ class Service:
                         owner_type="agent", owner_id="main", layer=cand.get("layer"),
                         scope=cand.get("scope", "global"), scope_label=cand.get("scope_label"),
                         summary=cand.get("summary"), tags=cand.get("tags"),
-                        source={"session_id": session_id, "role": "llm-agent-distill"},
+                        source={
+                            "session_id": session_id, "role": "llm-agent-distill",
+                            "source_kind": "llm-agent", "review_state": "auto",
+                        },
                         importance=cand.get("importance", 0.6), quality=cand.get("quality"),
                         confidence=cand.get("confidence", 0.7), state=cand.get("state", "normal"),
                         pinned=bool(cand.get("pinned", False)),
@@ -413,7 +425,10 @@ class Service:
                     content=textutil.truncate(content, 800), kind="episode", scope=scope,
                     scope_label=label, summary=textutil.truncate(summary, 140),
                     tags=["auto", "llm", "session-summary"],
-                    source={"session_id": session_id, "role": "llm-summary"},
+                    source={
+                        "session_id": session_id, "role": "llm-summary",
+                        "source_kind": "llm-summary", "review_state": "auto",
+                    },
                     importance=0.5, dedupe=True, dedupe_sim=0.9,
                 )
                 self.store.conn.execute(
@@ -619,7 +634,11 @@ class Service:
                 tokens = res["tokens"]
                 context_tokens = ctx_tokens
                 ratio = (tokens / context_tokens) if context_tokens and context_tokens >= 400 else None
-                self.store.log_inject(p.get("session_id"), p.get("turn"), p.get("step"), ids, tokens, ratio)
+                self.store.log_inject(
+                    p.get("session_id"), p.get("turn"), p.get("step"), ids, tokens, ratio,
+                    query=query, specific_query=bool(res.get("specific_query")),
+                    debug=res.get("debug") or [],
+                )
                 if ids:
                     self.store.touch(ids)
             return {
@@ -979,6 +998,8 @@ class HttpHandler(BaseHTTPRequestHandler):
                 self._json({
                     "query": query, "text": res["text"], "tokens": res["tokens"],
                     "budget": res["budget"],
+                    "query_used": res.get("query_used"),
+                    "specific_query": res.get("specific_query"),
                     "mode": res.get("mode"), "mode_label": res.get("mode_label"),
                     "voice": res.get("voice"),
                     "memories": [

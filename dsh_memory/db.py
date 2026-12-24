@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .persona import CORE_PERSONA
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -200,6 +200,10 @@ CREATE TABLE IF NOT EXISTS inject_log (
     memory_ids TEXT NOT NULL DEFAULT '[]',
     tokens INTEGER NOT NULL DEFAULT 0,
     ratio REAL,
+    query_hash TEXT,
+    query_terms TEXT NOT NULL DEFAULT '[]',
+    specific_query INTEGER NOT NULL DEFAULT 0,
+    debug_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inject_created ON inject_log(created_at DESC);
@@ -243,6 +247,15 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE agent_profiles ADD COLUMN persona_source TEXT NOT NULL DEFAULT 'auto'"
         )
+    icols = {r[1] for r in conn.execute("PRAGMA table_info(inject_log)")}
+    for name, ddl in (
+        ("query_hash", "TEXT"),
+        ("query_terms", "TEXT NOT NULL DEFAULT '[]'"),
+        ("specific_query", "INTEGER NOT NULL DEFAULT 0"),
+        ("debug_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if name not in icols:
+            conn.execute(f"ALTER TABLE inject_log ADD COLUMN {name} {ddl}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_mem_block ON memories(block, archived, deleted_at)"
     )

@@ -57,7 +57,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "inject_ratio": "0.08",
     "inject_top_k": "5",
     "inject_min_score": "0.45",
-    "inject_min_sim": "0.55",
+    "inject_min_sim": "0.62",
     "inject_voice_enabled": "1",
     "inject_voice_budget_tokens": "160",
     "inject_voice_examples": "3",
